@@ -1,0 +1,150 @@
+# 基础部署：管理端、Go、Python、PostgreSQL 和 Redis；对象存储复用外部 MinIO/S3。
+# 默认沿用原项目名，避免迁入 back 后改用另一组容器和数据卷。
+name: myai-knowledge
+services:
+  web:
+    # 构建独立前端镜像，同时提供内部服务共享的网络命名空间。
+    build:
+      context: ../front # 以本 Compose 文件所在目录为基准，仅使用 front 作为构建上下文。
+      dockerfile: Dockerfile # 读取 front 中的独立多阶段构建文件。
+      target: web # 只产出 Nginx 静态站运行阶段。
+    # 容器意外退出时自动恢复；手动停止则保持停止。
+    restart: unless-stopped
+    # 使用轻量 init 转发信号并回收子进程。
+    init: true
+    ports:
+      # 仅发布到宿主机回环；访问 8181，容器内 Nginx 接收 8080，不映射 API/gRPC 端口。
+      - "127.0.0.1:${KNOWLEDGE_WEB_PORT:-8181}:8080"
+
+  parser:
+    # 构建 Python 文档解析镜像，不需要数据库或 S3 凭证。
+    build:
+      context: . # 仅从 back 读取解析代码、gRPC 绑定和探针脚本。
+      dockerfile: Dockerfile # 读取 back 中的多阶段构建文件。
+      target: parser # 只产出 Python 运行阶段。
+    # 与 Go 使用同一回环地址；不能同时为本服务配置独立 networks 或 ports。
+    network_mode: service:web
+    depends_on:
+      web:
+        condition: service_started # 网络命名空间由已启动的 web 提供。
+    init: true # 转发终止信号并回收孤儿进程。
+    restart: unless-stopped # 解析服务异常退出时恢复，不重新创建数据。
+    environment:
+      # 内部 gRPC 监听地址，Go 与健康探针共用。
+      KNOWLEDGE_PARSER_ADDR: '127.0.0.1:50051'
+      # 必填调用令牌，不能放入前端或构建参数。
+      KNOWLEDGE_PARSER_TOKEN: ${KNOWLEDGE_PARSER_TOKEN:?请设置解析令牌}
+    healthcheck:
+      # 使用内部令牌读取 Status，检查引擎就绪，不解析真实文件。
+      test: [CMD, python, check-parser.py]
+      interval: 20s # 两次检查间隔；避免占用过多解析名额。
+      timeout: 4s # Docker 单次探针超时。
+      retries: 5 # 连续失败次数达到此值才标为不健康。
+      start_period: 10s # Python 导入依赖期间的宽限时间。
+
+  api:
+    # 构建 Go 服务镜像；同一进程提供 REST、迁移和 Asynq Worker。
+    build:
+      context: . # 仅从 back 读取 Go 源码和编号 SQL 迁移。
+      dockerfile: Dockerfile # 读取 back 中的多阶段构建文件。
+      target: api # 只产出 Go 运行阶段，不把编译器打进镜像。
+    # 使用 web 的网络命名空间以保持 Go 监听回环；Nginx 用回环代理 REST。
+    network_mode: service:web
+    init: true # 负责进程信号转发和子进程回收。
+    restart: unless-stopped # 启动失败或异常退出后按 Docker 策略恢复。
+    stop_signal: SIGINT # Go 当前监听 SIGINT，允许 HTTP 和 Worker 正常退出。
+    stop_grace_period: 45s # 等待 Go 的 HTTP、任务队列和日志清理完成。
+    depends_on:
+      web:
+        condition: service_started # 先准备共享网络命名空间。
+      postgres:
+        condition: service_healthy # 等待 PostgreSQL 可连接后再执行迁移。
+      redis:
+        condition: service_healthy # 等待 Redis 可接收任务后再启动 Worker。
+      parser:
+        condition: service_healthy # 确认内部 gRPC 可用。
+    environment:
+      # libpq 连接 URI：固定使用 Compose 私网中的库名和角色；随机密码只填字母数字，避免 URI 转义。
+      KNOWLEDGE_DATABASE_URL: postgresql://knowledge:${POSTGRES_PASSWORD:?请设置数据库随机口令}@postgres:5432/knowledge?sslmode=disable
+      # Redis 任务队列的 Compose 私网地址。
+      KNOWLEDGE_REDIS_ADDR: 'redis:6379'
+      # 专用逻辑库编号，与任务队列隔离用 Redis 实例配套。
+      KNOWLEDGE_REDIS_DB: '1'
+      # Go 监听在共享网络命名空间的回环，只供同命名空间内的 Nginx 使用。
+      KNOWLEDGE_HTTP_ADDR: '127.0.0.1:8091'
+      # 连接同命名空间的 Python gRPC 服务。
+      KNOWLEDGE_PARSER_ADDR: '127.0.0.1:50051'
+      # Python gRPC 的内部调用令牌。
+      KNOWLEDGE_PARSER_TOKEN: ${KNOWLEDGE_PARSER_TOKEN:?请设置解析令牌}
+      # 应用启动必需的独立开发令牌；Nginx 不开放开发路由。
+      KNOWLEDGE_TEST_TOKEN: ${KNOWLEDGE_TEST_TOKEN:?请设置独立开发令牌}
+      # 与浏览器地址一致，用于同源校验和邀请链接。
+      KNOWLEDGE_CONSOLE_ORIGIN: ${KNOWLEDGE_CONSOLE_ORIGIN:?请设置管理端完整 Origin}
+      # 可选，空库时首次创建平台管理员；两个变量必须成对填写。
+      KNOWLEDGE_BOOTSTRAP_ADMIN_EMAIL: ${KNOWLEDGE_BOOTSTRAP_ADMIN_EMAIL:-}
+      KNOWLEDGE_BOOTSTRAP_ADMIN_PASSWORD: ${KNOWLEDGE_BOOTSTRAP_ADMIN_PASSWORD:-}
+      # 外部 S3/MinIO 主机和端口，容器必须能访问。
+      KNOWLEDGE_S3_ENDPOINT: ${KNOWLEDGE_S3_ENDPOINT:?请填写现有 S3 或 MinIO 的主机和端口}
+      # 事先创建的私有知识库 bucket 名称。
+      KNOWLEDGE_S3_BUCKET: ${KNOWLEDGE_S3_BUCKET:-knowledge}
+      # 专用访问密钥 ID 和密钥，仅传给 Go。
+      KNOWLEDGE_S3_ACCESS_KEY: ${KNOWLEDGE_S3_ACCESS_KEY:?请填写对象存储访问密钥 ID}
+      KNOWLEDGE_S3_SECRET_KEY: ${KNOWLEDGE_S3_SECRET_KEY:?请填写对象存储私密密钥}
+      # 对象存储连接是否使用 TLS，以及签名所用区域。
+      KNOWLEDGE_S3_TLS: ${KNOWLEDGE_S3_TLS:-true}
+      KNOWLEDGE_S3_REGION: ${KNOWLEDGE_S3_REGION:-}
+      # 可选 OpenSearch HTTPS 地址与物理索引名称；两者一起留空则不启用 BM25。
+      KNOWLEDGE_OPENSEARCH_URL: ${KNOWLEDGE_OPENSEARCH_URL:-}
+      KNOWLEDGE_OPENSEARCH_BM25_INDEX: ${KNOWLEDGE_OPENSEARCH_BM25_INDEX:-}
+      # 已有 OpenSearch 的 Basic Auth 账号和密码，配对填写。
+      KNOWLEDGE_OPENSEARCH_USER: ${KNOWLEDGE_OPENSEARCH_USER:-}
+      KNOWLEDGE_OPENSEARCH_PASSWORD: ${KNOWLEDGE_OPENSEARCH_PASSWORD:-}
+    volumes:
+      # 持久化日志工厂的 log.txt 和轮转文件，不向其他服务挂载。
+      - api_logs:/app/log
+    healthcheck:
+      # 检查 HTTP 进程存活，不代表依赖或文档处理的全链路状态。
+      test: [CMD, curl, --fail, --silent, --max-time, '2', 'http://127.0.0.1:8091/healthz']
+      interval: 15s # 存活检查间隔。
+      timeout: 3s # Docker 侧单次探针超时。
+      retries: 5 # 连续失败后标记为不健康。
+      start_period: 20s # 留出数据库迁移和队列初始化时间。
+
+  postgres:
+    # 使用 PostgreSQL 17 镜像，数据卷挂载点对应此大版本。
+    image: postgres:17-bookworm
+    restart: unless-stopped # 异常退出恢复；不对外发布数据库端口。
+    environment:
+      POSTGRES_DB: knowledge # 初次初始化创建的业务数据库。
+      POSTGRES_USER: knowledge # 初次初始化创建的数据库角色，供 Go 迁移及访问。
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置数据库随机口令} # 仅首次初始化设置库内密码。
+    volumes:
+      - postgres_data:/var/lib/postgresql/data # 权威业务数据持久化，重建容器不会清库。
+    healthcheck:
+      # 用 TCP 排除首次初始化阶段仅监听 Unix socket 的临时实例。
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, knowledge, -d, knowledge]
+      interval: 5s # 就绪探针间隔。
+      timeout: 3s # 单次探针上限。
+      retries: 20 # 不健康阈值。
+      start_period: 10s # 首次初始化宽限时间。
+
+  redis:
+    # Redis 7 仅供私网内的 Asynq 使用；不映射端口。
+    image: redis:7.4-alpine
+    restart: unless-stopped # 保留队列卷并恢复进程。
+    # 开启 AOF 持久化，按秒同步；内存不足报错，不自动淘汰任务键。
+    command: [redis-server, --appendonly, 'yes', --appendfsync, everysec, --maxmemory-policy, noeviction]
+    volumes:
+      - redis_data:/data # 保存队列持久化文件。
+    healthcheck:
+      test: [CMD, redis-cli, ping] # 用内置客户端验证队列服务可应答。
+      interval: 5s # 探针间隔。
+      timeout: 3s # 探针超时。
+      retries: 12 # 不健康阈值。
+      start_period: 5s # AOF 恢复宽限时间。
+
+# 默认命名卷随项目名命名；普通重建保留，执行 down -v 会删除，请勿对现有数据误用。
+volumes:
+  postgres_data: {} # PostgreSQL 权威元数据和任务记录，需重点备份。
+  redis_data: {} # Asynq 队列的 Redis AOF 数据。
+  api_logs: {} # Go 中文结构化日志文件。

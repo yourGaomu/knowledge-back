@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package knowledge.parser.v1;
+option go_package = "myai-knowledge/parser/v1;parserv1";
+
+service Parser {
+  rpc Parse(ParseRequest) returns (ParseResponse);
+  // 仅供受信 Go 进程检查就绪和读取脱敏计数。
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  bool ready = 1; // Worker 已完成注册与引擎构造。
+  repeated EngineStatus engines = 2; // 固定注册标识按字典序排列。
+  uint32 max_concurrent = 3; // Worker 全局解析并发上限。
+  uint32 max_file_bytes = 4; // 原件字节上限。
+  uint32 max_result_bytes = 5; // 结果字节上限。
+  uint32 max_blocks = 6; // 文档 IR 块上限。
+  uint32 max_text_bytes = 7; // 文档 IR 文本字节上限。
+}
+
+message EngineStatus {
+  string engine_id = 1; // 镜像声明的引擎标识。
+  uint32 ir_version = 2; // 引擎的 IR 契约版本。
+  repeated string extensions = 3; // 引擎支持的文件后缀。
+  uint64 ok = 4; // 成功解析次数。
+  uint64 invalid = 5; // 引擎处理中的无效原件或超出预算次数。
+  uint64 failed = 6; // 其他解析失败次数。
+  uint64 elapsed_ms = 7; // 解析累计耗时，单位毫秒。
+  uint64 canceled = 8; // 引擎处理期间被客户端取消或超时的次数。
+}
+
+message ParseRequest {
+  string filename = 1;
+  bytes content = 2;
+}
+
+message Source {
+  // 未知位置省略，页码、行号与段落序号从 1 开始。
+  uint32 page = 1;
+  string heading = 2;
+  uint32 line = 3;
+  string sheet = 4;
+  uint32 row = 5;
+  // 从上级到当前章节的标题路径。
+  repeated string heading_path = 6;
+  // Word 正文段落在文档正文段落序列中的位置。
+  uint32 paragraph = 7;
+}
+
+// BlockKind 标识解析结构，不规定最终切片边界。
+enum BlockKind {
+  BLOCK_KIND_UNSPECIFIED = 0;
+  BLOCK_KIND_HEADING = 1;
+  BLOCK_KIND_PARAGRAPH = 2;
+  BLOCK_KIND_TABLE_ROW = 3;
+  BLOCK_KIND_CODE = 4;
+}
+
+message Block {
+  // 块正文；切片偏移以该文本的 Unicode code point 为准。
+  string text = 1;
+  // 原件定位。
+  Source source = 2;
+  // 块类型。
+  BlockKind kind = 3;
+  // 标题层级，非标题为 0。
+  uint32 heading_level = 4;
+  // 文档内从 1 开始的表实例号，非表格为 0。
+  uint32 table_id = 5;
+  // 是否由原件明确标注为表头。
+  bool table_header = 6;
+  // 表行列数，非表格为 0。
+  uint32 column_count = 7;
+}
+
+message ParseResponse {
+  repeated Block blocks = 1;
+}

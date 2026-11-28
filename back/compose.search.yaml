@@ -1,0 +1,54 @@
+# 可选本地 BM25：必须和 compose.yaml 一起加载。此服务仅限本地联调，未启用 OpenSearch 认证。
+services:
+  api:
+    depends_on:
+      search-init:
+        condition: service_completed_successfully # 先确保具体 BM25 索引已创建且映射兼容。
+    environment:
+      KNOWLEDGE_OPENSEARCH_URL: 'http://127.0.0.1:9200' # 回环地址，无宿主机端口映射。
+      KNOWLEDGE_OPENSEARCH_BM25_INDEX: ${KNOWLEDGE_LOCAL_BM25_INDEX:-bm25_chunks_cjk_v1_g1} # 本地具体索引名。
+      KNOWLEDGE_OPENSEARCH_USER: '' # 覆盖基础文件中的外部账号；本地实例不接受生产凭证。
+      KNOWLEDGE_OPENSEARCH_PASSWORD: '' # 覆盖外部密码，保持本地连接无认证。
+
+  search:
+    # 本仓库 BM25 已用 OpenSearch 2.19.3 验收；默认不启动此服务。
+    image: opensearchproject/opensearch:2.19.3
+    # 共享网络命名空间，但仅监听它的回环；私网中的其他容器也不能直接访问 9200。
+    network_mode: service:web
+    depends_on:
+      web:
+        condition: service_started # 先提供共享网络命名空间。
+    restart: unless-stopped # 服务退出后恢复，数据保存在卷中。
+    environment:
+      discovery.type: single-node # 本地单节点，不发现其他 OpenSearch 实例。
+      network.host: '127.0.0.1' # HTTP 与节点连接均限制在回环，禁止发布端口。
+      DISABLE_INSTALL_DEMO_CONFIG: 'true' # 不写入演示证书或演示账号。
+      DISABLE_SECURITY_PLUGIN: 'true' # 只适用于未发布端口的本地联调实例。
+      OPENSEARCH_JAVA_OPTS: '-Xms512m -Xmx512m' # 固定 JVM 堆为 512 MiB；容器实际占用会更高。
+    volumes:
+      - search_data:/usr/share/opensearch/data # 保存可重建的索引投影，不能代替数据库或原件备份。
+    healthcheck:
+      # 等待主分片可用；脚本也检查响应，不把超时的 HTTP 200 视为就绪。
+      test: [CMD-SHELL, 'curl -fsS --max-time 3 "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=2s" | grep -Eq ''"timed_out"[[:space:]]*:[[:space:]]*false''']
+      interval: 8s # 就绪检查间隔。
+      timeout: 5s # Docker 侧探针超时。
+      retries: 15 # 连续失败后停止启动依赖服务。
+      start_period: 30s # JVM 启动和恢复索引的宽限时间。
+
+  search-init:
+    # 复用已有 Python 镜像中的标准库脚本，不启动解析服务。
+    build:
+      context: . # 以基础 Compose 文件所在的 back 为构建上下文，读取部署辅助脚本。
+      dockerfile: Dockerfile # 复用 back 中的 Python 运行阶段。
+      target: parser # 使用同一 Python 运行镜像，不引入额外基础镜像。
+    network_mode: service:web # 使用共享回环访问 OpenSearch。
+    depends_on:
+      search:
+        condition: service_healthy # 主分片可用后再建索引。
+    restart: 'no' # 一次性初始化；失败时不反复写入，修复后人为重跑。
+    command: [python, init-bm25.py] # 幂等初始化，不删除或覆盖已有数据。
+    environment:
+      KNOWLEDGE_LOCAL_BM25_INDEX: ${KNOWLEDGE_LOCAL_BM25_INDEX:-bm25_chunks_cjk_v1_g1} # 与 Go 绑定名称一致。
+
+volumes:
+  search_data: {} # 此卷只用于可选的本地 OpenSearch。

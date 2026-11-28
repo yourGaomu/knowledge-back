@@ -1,0 +1,200 @@
+// Package modelprovider 定义模型能力端口及首批协议工厂，不负责端点授权、凭证及网络出站。
+package modelprovider
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"myai-knowledge/internal/registry"
+)
+
+const (
+	OpenAIEmbeddings     = "openai_embeddings"      // OpenAI-compatible Embeddings API。
+	OpenAIChat           = "openai_chat"            // OpenAI-compatible 文本 Chat API。
+	OpenAIMultimodalChat = "openai_multimodal_chat" // OpenAI-compatible 多模态 Chat API。
+	CohereRerank         = "cohere_rerank"          // Cohere v2 Rerank API。
+	BailianRerank        = "bailian_rerank"         // 百炼原生 DashScope Rerank API。
+)
+
+const (
+	EmbeddingsOperation = "embeddings"                              // 相对于批准的 OpenAI-compatible Base URL。
+	ChatOperation       = "chat/completions"                        // 文本及多模态共用的固定相对操作。
+	CohereOperation     = "rerank"                                  // 相对于 Cohere v2 Base URL。
+	BailianOperation    = "services/rerank/text-rerank/text-rerank" // 相对于 DashScope 原生 API Base URL。
+)
+
+type Capability string
+
+const (
+	Embed  Capability = "embedding"
+	Rank   Capability = "rerank"
+	Chat   Capability = "chat"
+	Vision Capability = "vlm"
+	Graph  Capability = "graph_extraction"
+)
+
+// Protocol 描述注册的能力契约及唯一外发操作，不包含端点地址或凭证。
+type Protocol struct {
+	Version   int    // 本地适配契约版本，不等同于厂商 API 路径版本。
+	Operation string // 连接到已批准 Base URL 时唯一准许的相对路径。
+}
+
+type protocolKey struct {
+	capability Capability // 此调用所要求的授权用途。
+	adapter    string     // 工厂注册 ID。
+}
+
+var (
+	ErrConfig   = errors.New("模型适配器配置无效")
+	ErrInput    = errors.New("模型请求参数无效")
+	ErrResponse = errors.New("模型响应格式或结果无效")
+	ErrCall     = errors.New("模型端点调用失败")
+	ErrDenied   = errors.New("模型调用未获授权")
+	ErrLimited  = registry.ErrLimited
+)
+
+// JSONEndpoint 由通过授权的出站边界提供。实现须绑定端点、凭证与调用权限，限制响应大小，不跟随跳转。
+// 接口刻意不接收 Base URL 或凭证；协议适配器无法自己连接网络。
+type JSONEndpoint interface {
+	// PostJSON 向已绑定端点提交固定协议的相对操作路径；输出为解码后的指定结构。
+	PostJSON(ctx context.Context, operation string, input, output any) error
+}
+
+// Config 是从受信模型 Profile 读取的构造参数，不含网络配置或明文凭证。
+type Config struct {
+	Endpoint   JSONEndpoint // 已批准、限用途的调用边界。
+	Model      string       // Provider 里的模型标识。
+	Dimensions int          // 向量契约维度；只在 Embedding 使用。
+}
+
+type EmbeddingProvider interface {
+	// Embed 按原输入顺序返回向量，每个向量必须符合配置维度。
+	Embed(context.Context, []string) ([][]float32, error)
+}
+
+type RerankProvider interface {
+	// Rerank 为已复核授权的候选重排，结果指向输入位置，不返回远端切片正文。
+	Rerank(context.Context, string, []string, int) ([]Reranked, error)
+}
+
+type ChatProvider interface {
+	// Complete 输入受信指令和用户内容，返回非流式文本或安全错误。
+	Complete(ctx context.Context, instruction, text string) (string, error)
+}
+
+type VisionProvider interface {
+	// ReadPage 输入受信指令和页面图像；图像内联，不接受任意远程 URL。
+	ReadPage(ctx context.Context, instruction string, page ImagePage) (string, error)
+}
+
+type ImagePage struct {
+	MediaType string // image/png 或 image/jpeg。
+	Bytes     []byte // 已选页图的二进制内容。
+}
+
+type Reranked struct {
+	Index int     // 相对于输入候选列表的零基位置。
+	Score float64 // 该模型输出的相关性分数，仅供同一次调用内比较。
+}
+
+// Fact 是待审查的图谱抽取事实，证据必须在一个源切片内定位。
+type Fact struct {
+	Subject   string // 关系起点实体。
+	Predicate string // 关系类别或关系名称。
+	Object    string // 关系终点实体。
+	Evidence  string // 可在输入原文逐字找到的证据。
+	StartRune int    // 零基 Unicode 起始偏移，包含此位置。
+	EndRune   int    // Unicode 结束偏移，不含此位置。
+}
+
+type GraphExtractor interface {
+	// Extract 从单个授权来源切片提取有原文证据的事实；不写业务库或 Neo4j。
+	Extract(context.Context, string) ([]Fact, error)
+}
+
+// Factories 分别装配能力，避免通过错误的协议构造其他能力或回退到默认供应商。
+type Factories struct {
+	Embedding *registry.Registry[Config, EmbeddingProvider] // 只认 Embedding 适配器标识。
+	Reranking *registry.Registry[Config, RerankProvider]    // 只认 Rerank 适配器标识。
+	Chat      *registry.Registry[Config, ChatProvider]      // 只认文本 Chat 标识。
+	Vision    *registry.Registry[Config, VisionProvider]    // 只认接受页图的标识。
+	Graph     *registry.Registry[Config, GraphExtractor]    // 只认图谱抽取实现标识。
+	protocols map[protocolKey]Protocol                      // 与构造器同处注册的协议声明。
+}
+
+// NewFactories 注册 V1 协议，构造器不发出探测或其他网络请求。
+func NewFactories() (f Factories, err error) {
+	f.protocols = make(map[protocolKey]Protocol)
+	if f.Embedding, err = registry.New(register(&f, Embed, OpenAIEmbeddings, EmbeddingsOperation, newEmbeddings)); err != nil {
+		return Factories{}, err
+	}
+	if f.Reranking, err = registry.New(
+		register(&f, Rank, CohereRerank, CohereOperation, newCohere),
+		register(&f, Rank, BailianRerank, BailianOperation, newBailian),
+	); err != nil {
+		return Factories{}, err
+	}
+	if f.Chat, err = registry.New(register(&f, Chat, OpenAIChat, ChatOperation, newTextChat)); err != nil {
+		return Factories{}, err
+	}
+	if f.Vision, err = registry.New(register(&f, Vision, OpenAIMultimodalChat, ChatOperation, newVision)); err != nil {
+		return Factories{}, err
+	}
+	if f.Graph, err = registry.New(register(&f, Graph, OpenAIChat, ChatOperation, func(ctx context.Context, cfg Config) (GraphExtractor, error) {
+		provider, err := f.Chat.Build(ctx, OpenAIChat, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return chatExtractor{chat: provider}, nil
+	})); err != nil {
+		return Factories{}, err
+	}
+	return f, nil
+}
+
+func register[T any](f *Factories, capability Capability, adapter, operation string, build func(context.Context, Config) (T, error)) registry.Entry[Config, T] {
+	f.protocols[protocolKey{capability: capability, adapter: adapter}] = Protocol{Version: 1, Operation: operation}
+	fields := []registry.Field{{Name: "model", Type: "string", Required: true, Rule: "模型 ID，最多 200 字节"},
+		{Name: "endpoint", Type: "reference", Required: true, Rule: "经平台批准且绑定凭证、用途的出站端口"}}
+	if capability == Embed {
+		fields = append(fields, registry.Field{Name: "dimensions", Type: "integer", Required: true, Rule: "1–4096"})
+	}
+	return registry.Entry[Config, T]{ID: adapter, Spec: registry.Spec{Version: 1, Capability: string(capability), Fields: fields,
+		Health: registry.PolicyPreflight, Limits: registry.Limits{Timeout: 15 * time.Second, MaxInFlight: 8, PerSecond: 16, Burst: 16,
+			InputBudget: "协议各自校验文本及批量；出站请求和响应各不超过 8 MiB"}},
+		Build: func(ctx context.Context, cfg Config, _ *registry.Monitor) (T, error) { return build(ctx, cfg) }}
+}
+
+// Reports 汇总各模型用途的出站操作与预检计数。
+func (f Factories) Reports() []registry.Report {
+	return slices.Concat(f.Embedding.Reports(), f.Reranking.Reports(), f.Chat.Reports(), f.Vision.Reports(), f.Graph.Reports())
+}
+
+// Protocol 返回指定能力与适配器的契约声明；未注册组合返回 false，不回退到别的用途。
+func (f Factories) Protocol(capability Capability, adapter string) (Protocol, bool) {
+	p, ok := f.protocols[protocolKey{capability: capability, adapter: adapter}]
+	return p, ok
+}
+
+func validModel(cfg Config) bool {
+	return cfg.Endpoint != nil && strings.TrimSpace(cfg.Model) == cfg.Model && validText(cfg.Model, 200) && !strings.ContainsAny(cfg.Model, "\t\r\n")
+}
+
+// safeCallError 只保留可判断的错误类别，避免上层意外输出供应商原始响应。
+func safeCallError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, ErrDenied):
+		return ErrDenied
+	case errors.Is(err, ErrLimited):
+		return ErrLimited
+	default:
+		return ErrCall
+	}
+}

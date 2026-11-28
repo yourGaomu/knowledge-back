@@ -1,0 +1,7 @@
+# 忽略后端 Python 虚拟环境和测试缓存；依赖版本由 requirements.txt 声明。
+.venv/
+.pytest_cache/
+
+# 忽略 Go 本机编译的可执行程序和测试程序。
+*.exe
+*.test
