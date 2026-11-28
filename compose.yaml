@@ -1,32 +1,32 @@
-# 基础部署：管理端、Go、Python、PostgreSQL 和 Redis；对象存储复用外部 MinIO/S3。
-# 默认沿用原项目名，避免迁入 back 后改用另一组容器和数据卷。
+# 基础部署：API 网关、Go、Python、PostgreSQL 和 Redis；不包含管理端前端。
+# 保持原项目名，避免目录迁移后误用新建的数据卷。
 name: myai-knowledge
 services:
-  web:
-    # 构建独立前端镜像，同时提供内部服务共享的网络命名空间。
+  gateway:
+    # 对外只代理正式 API 和健康检查，同时提供内部服务共用的网络命名空间。
     build:
-      context: ../front # 以本 Compose 文件所在目录为基准，仅使用 front 作为构建上下文。
-      dockerfile: Dockerfile # 读取 front 中的独立多阶段构建文件。
-      target: web # 只产出 Nginx 静态站运行阶段。
+      context: . # 从当前后端仓库构建，不需要前端目录。
+      dockerfile: Dockerfile # 读取后端仓库的构建文件。
+      target: gateway # 只产出 API 反向代理镜像，不包含前端资源。
     # 容器意外退出时自动恢复；手动停止则保持停止。
     restart: unless-stopped
     # 使用轻量 init 转发信号并回收子进程。
     init: true
     ports:
-      # 仅发布到宿主机回环；访问 8181，容器内 Nginx 接收 8080，不映射 API/gRPC 端口。
-      - "127.0.0.1:${KNOWLEDGE_WEB_PORT:-8181}:8080"
+      # 仅发布到宿主机回环；宿主机默认访问 8181，容器内网关监听 8080。
+      - "127.0.0.1:${KNOWLEDGE_API_PORT:-8181}:8080"
 
   parser:
     # 构建 Python 文档解析镜像，不需要数据库或 S3 凭证。
     build:
-      context: . # 仅从 back 读取解析代码、gRPC 绑定和探针脚本。
-      dockerfile: Dockerfile # 读取 back 中的多阶段构建文件。
+      context: . # 从仓库根读取解析代码、gRPC 绑定和探针脚本。
+      dockerfile: Dockerfile # 读取后端仓库的构建文件。
       target: parser # 只产出 Python 运行阶段。
     # 与 Go 使用同一回环地址；不能同时为本服务配置独立 networks 或 ports。
-    network_mode: service:web
+    network_mode: service:gateway
     depends_on:
-      web:
-        condition: service_started # 网络命名空间由已启动的 web 提供。
+      gateway:
+        condition: service_started # 网络命名空间由已启动的网关提供。
     init: true # 转发终止信号并回收孤儿进程。
     restart: unless-stopped # 解析服务异常退出时恢复，不重新创建数据。
     environment:
@@ -45,17 +45,17 @@ services:
   api:
     # 构建 Go 服务镜像；同一进程提供 REST、迁移和 Asynq Worker。
     build:
-      context: . # 仅从 back 读取 Go 源码和编号 SQL 迁移。
-      dockerfile: Dockerfile # 读取 back 中的多阶段构建文件。
+      context: . # 从仓库根读取 Go 源码和编号 SQL 迁移。
+      dockerfile: Dockerfile # 读取后端仓库的构建文件。
       target: api # 只产出 Go 运行阶段，不把编译器打进镜像。
-    # 使用 web 的网络命名空间以保持 Go 监听回环；Nginx 用回环代理 REST。
-    network_mode: service:web
+    # 使用 API 网关的网络命名空间以保持 Go 监听回环。
+    network_mode: service:gateway
     init: true # 负责进程信号转发和子进程回收。
     restart: unless-stopped # 启动失败或异常退出后按 Docker 策略恢复。
     stop_signal: SIGINT # Go 当前监听 SIGINT，允许 HTTP 和 Worker 正常退出。
     stop_grace_period: 45s # 等待 Go 的 HTTP、任务队列和日志清理完成。
     depends_on:
-      web:
+      gateway:
         condition: service_started # 先准备共享网络命名空间。
       postgres:
         condition: service_healthy # 等待 PostgreSQL 可连接后再执行迁移。
@@ -70,7 +70,7 @@ services:
       KNOWLEDGE_REDIS_ADDR: 'redis:6379'
       # 专用逻辑库编号，与任务队列隔离用 Redis 实例配套。
       KNOWLEDGE_REDIS_DB: '1'
-      # Go 监听在共享网络命名空间的回环，只供同命名空间内的 Nginx 使用。
+      # Go 监听在共享网络命名空间的回环，由 API 网关访问。
       KNOWLEDGE_HTTP_ADDR: '127.0.0.1:8091'
       # 连接同命名空间的 Python gRPC 服务。
       KNOWLEDGE_PARSER_ADDR: '127.0.0.1:50051'

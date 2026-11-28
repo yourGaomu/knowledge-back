@@ -46,3 +46,10 @@ COPY deploy/check-parser.py deploy/init-bm25.py ./
 USER 10002:10002
 # 默认启动 gRPC 服务，Compose 可用 command 为一次性索引初始化任务换入口。
 CMD ["python", "server.py"]
+
+# 网关独立代理正式 REST，不包含或构建前端页面。
+FROM nginxinc/nginx-unprivileged:1.28-alpine AS gateway
+# 替换默认站点，只允许明确列出的后端路由。
+COPY deploy/gateway.conf /etc/nginx/conf.d/default.conf
+# 非 root 网关监听 8080；宿主机发布地址由 Compose 决定。
+EXPOSE 8080

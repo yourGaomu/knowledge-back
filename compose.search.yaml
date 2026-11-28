@@ -14,9 +14,9 @@ services:
     # 本仓库 BM25 已用 OpenSearch 2.19.3 验收；默认不启动此服务。
     image: opensearchproject/opensearch:2.19.3
     # 共享网络命名空间，但仅监听它的回环；私网中的其他容器也不能直接访问 9200。
-    network_mode: service:web
+    network_mode: service:gateway
     depends_on:
-      web:
+      gateway:
         condition: service_started # 先提供共享网络命名空间。
     restart: unless-stopped # 服务退出后恢复，数据保存在卷中。
     environment:
@@ -38,10 +38,10 @@ services:
   search-init:
     # 复用已有 Python 镜像中的标准库脚本，不启动解析服务。
     build:
-      context: . # 以基础 Compose 文件所在的 back 为构建上下文，读取部署辅助脚本。
-      dockerfile: Dockerfile # 复用 back 中的 Python 运行阶段。
+      context: . # 从后端仓库根目录读取部署辅助脚本。
+      dockerfile: Dockerfile # 复用后端构建文件中的 Python 运行阶段。
       target: parser # 使用同一 Python 运行镜像，不引入额外基础镜像。
-    network_mode: service:web # 使用共享回环访问 OpenSearch。
+    network_mode: service:gateway # 使用共享回环访问 OpenSearch。
     depends_on:
       search:
         condition: service_healthy # 主分片可用后再建索引。

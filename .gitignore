@@ -1,7 +1,19 @@
+# 只提交无凭证模板，不提交本机环境文件或密钥。
+.env
+.env.*
+!.env.example
+
 # 忽略后端 Python 虚拟环境和测试缓存；依赖版本由 requirements.txt 声明。
 .venv/
+__pycache__/
+*.py[cod]
 .pytest_cache/
 
 # 忽略 Go 本机编译的可执行程序和测试程序。
 *.exe
 *.test
+
+# 忽略运行日志和 IDE 的本地配置。
+log/
+*.log
+.idea/
