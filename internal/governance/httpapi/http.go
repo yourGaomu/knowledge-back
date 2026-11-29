@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/time/rate"
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/httpserver"
+	"myai-knowledge/internal/ingest"
 )
 
 const sessionCookie = "mk_session"
@@ -26,6 +28,7 @@ type handler struct {
 	service     *governance.Service
 	documents   *governance.DocumentService
 	search      *governance.SearchService
+	parser      *ingest.ParserController
 	searchSlots chan struct{}
 	uploadSlots chan struct{}
 	logger      *slog.Logger
@@ -37,7 +40,7 @@ type handler struct {
 
 // Register 把治理接口注册到 router 的 /api/v1，使用 s 处理用例并用 logger 记录脱敏错误。
 // docs、search 为空时对应能力关闭；origin 无效时不注册并返回错误。
-func Register(router *gin.Engine, s *governance.Service, origin string, logger *slog.Logger, docs *governance.DocumentService, search *governance.SearchService) error {
+func Register(router *gin.Engine, s *governance.Service, origin string, logger *slog.Logger, docs *governance.DocumentService, search *governance.SearchService, parserControllers ...*ingest.ParserController) error {
 	u, err := url.Parse(origin)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != origin {
 		return errors.New("管理端 Origin 格式无效")
@@ -49,6 +52,9 @@ func Register(router *gin.Engine, s *governance.Service, origin string, logger *
 	h := &handler{service: s, logger: logger, origin: origin, secure: u.Scheme == "https", limit: rate.NewLimiter(1, 12), slots: make(chan struct{}, 4)}
 	h.documents, h.uploadSlots = docs, make(chan struct{}, 4)
 	h.search, h.searchSlots = search, make(chan struct{}, 8)
+	if len(parserControllers) > 0 {
+		h.parser = parserControllers[0]
+	}
 	// 1. 只在治理路由使用会话写保护，登录入口单独豁免 CSRF，不豁免同源校验。
 	api := router.Group("/api/v1", h.scope)
 	api.POST("/auth/login", h.originGuard, h.login)
@@ -70,6 +76,10 @@ func Register(router *gin.Engine, s *governance.Service, origin string, logger *
 	if search != nil {
 		api.POST("/spaces/:space/search", h.searchSpace)
 	}
+	h.registerMCP(api)
+	if h.parser != nil {
+		h.registerParser(api)
+	}
 	httpserver.Read(api, "/system/capabilities", h.capabilities)
 	// 2. 未实现的治理接口仍返回现有错误结构，且写请求仍经过相同的安全校验。
 	router.NoRoute(func(c *gin.Context) {
@@ -89,7 +99,13 @@ func Register(router *gin.Engine, s *governance.Service, origin string, logger *
 
 // scope 设置治理请求期限和禁止引用来源的响应头，然后执行后续处理。
 func (h *handler) scope(c *gin.Context) {
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	timeout := 10 * time.Second
+	if strings.Contains(c.FullPath(), "/upload-sessions") {
+		timeout = 55 * time.Second
+	} else if strings.HasSuffix(c.FullPath(), "/documents/url") {
+		timeout = 50 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 	c.Request = c.Request.WithContext(ctx)
 	c.Header("Referrer-Policy", "no-referrer")
@@ -277,6 +293,11 @@ func (h *handler) overview(c *gin.Context) {
 func (h *handler) capabilities(c *gin.Context) {
 	features := map[string]bool{"auth": true, "spaces": true, "members": true, "kb_crud": true, "platform_admin": true, "invite_email": false}
 	features["search"] = h.search != nil
+	features["url_import"] = h.documents != nil && h.documents.URLFetcher != nil
+	var urlMaxBytes, urlHTMLBytes int64
+	if features["url_import"] {
+		urlMaxBytes, urlHTMLBytes = h.documents.FileLimit(), h.documents.URLHTMLBytes
+	}
 	upload := map[string]any{"max_file_bytes": 0, "allowed_extensions": []string{}, "max_files_per_batch": 0, "max_concurrent_uploads": 0}
 	if h.documents != nil {
 		features["upload"], features["ir_preview"], features["retry"] = true, true, true
@@ -284,14 +305,14 @@ func (h *handler) capabilities(c *gin.Context) {
 		features["reparse"], features["batches"] = true, true
 		features["chunk_edit"], features["chunk_toggle"] = true, true
 		features["restore"] = h.documents.RestoreTarget != ""
-		upload = documentUploadCaps()
+		upload = h.documentUploadCaps()
 	}
 	writeJSON(c.Writer, 200, map[string]any{
 		"invitation":      map[string]int{"expires_in_hours": int(governance.InviteTTL.Hours())},
 		"password_policy": map[string]int{"min_length": governance.MinPasswordLength, "require_classes": governance.PasswordClasses},
 		"features":        features,
 		"upload":          upload,
-		"text_import":     map[string]int{"max_chars": 0}, "url_import": map[string]any{"enabled": false, "max_bytes": 0},
+		"text_import":     map[string]int{"max_chars": 0}, "url_import": map[string]any{"enabled": features["url_import"], "max_bytes": urlMaxBytes, "max_html_bytes": urlHTMLBytes, "max_url_length": governance.MaxImportURLLength},
 		"metadata": map[string]int{"max_fields_per_kb": 0, "max_attrs_per_doc": 0, "max_value_length": 64, "max_tags_per_doc": 30},
 		"mcp":      map[string]any{"tools": []any{}, "endpoint_url": "", "max_rate_limit_per_minute": 0, "max_response_tokens": 0},
 	})
@@ -426,5 +447,14 @@ var publicErrors = []struct {
 	{governance.ErrSearchChanged, 409, "检索期间知识库连续发布，请重试"},
 	{governance.ErrSearchUnavailable, 503, "关键词检索暂时不可用，请稍后重试"},
 	{governance.ErrFileFormat, 415, "仅支持 TXT、Markdown、DOCX、XLSX 和文本版 PDF"},
-	{governance.ErrFileSize, 413, "文件最大 16 MiB"},
+	{governance.ErrFileSize, 413, "文件超过当前入口允许的大小"},
+	{governance.ErrURLHTMLSize, 413, "网页响应超过部署配置允许的大小"},
+	{governance.ErrUploadIncomplete, 409, "还有分片未上传完成"},
+	{governance.ErrUploadPart, 422, "分片与文件校验信息不符"},
+	{governance.ErrUploadExpired, 410, "上传会话已失效，请重新选择文件"},
+	{governance.ErrUploadCapacity, 429, "未完成上传会话达到上限"},
+	{governance.ErrMultipartGone, 409, "分片会话已完成或失效，请重新读取上传进度"},
+	{governance.ErrURLBlocked, 422, "仅允许标准 HTTP/HTTPS 端口的公开地址，请检查链接及跳转目标"},
+	{governance.ErrURLEmpty, 422, "链接没有可解析的文件或网页正文"},
+	{governance.ErrURLFetch, 502, "抓取链接失败，请检查链接是否可公开访问后重试"},
 }

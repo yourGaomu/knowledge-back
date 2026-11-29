@@ -8,7 +8,11 @@ import (
 	"unicode/utf8"
 )
 
-const MaxFileBytes = 16 << 20
+const (
+	LegacyMaxFileBytes = 16 << 20  // 旧单请求入口和开发接口的上传上限。
+	DefaultFileBytes   = 64 << 20  // 正式部署的默认原件上限。
+	MaxFileBytes       = 128 << 20 // 解析传输和原件的绝对字节上限。
+)
 
 var (
 	ErrNotFound = errors.New("not found")
@@ -61,11 +65,12 @@ type SourceSpan struct {
 }
 
 type Chunk struct {
-	Ordinal   int          `json:"ordinal"` // 版本内从 1 开始的切片序号。
-	Text      string       `json:"text"`    // 来源正文，可包含块之间的换行分隔符。
-	Source    Source       `json:"source"`  // 第一处原件定位，供现有预览使用。
-	Spans     []SourceSpan `json:"-"`       // 完整来源区间，单独持久化。
-	IndexText string       `json:"-"`       // 检索输入，可补充标题路径和表头。
+	Ordinal     int          `json:"ordinal"` // 版本内从 1 开始的切片序号。
+	Text        string       `json:"text"`    // 来源正文，可包含块之间的换行分隔符。
+	Source      Source       `json:"source"`  // 第一处原件定位，供现有预览使用。
+	Spans       []SourceSpan `json:"-"`       // 完整来源区间，单独持久化。
+	IndexPrefix string       `json:"-"`       // 检索前缀，例如标题路径、工作表名或续片表头。
+	IndexText   string       `json:"-"`       // 检索输入，由 IndexPrefix 与当前原文正文组成。
 }
 
 type Parser interface {

@@ -80,6 +80,8 @@ type BatchFilter struct {
 }
 
 type BatchReader interface {
+	// BatchUpload 返回上传批次内同一幂等键登记的明细。
+	BatchUpload(context.Context, DocumentScope, string, string) (BatchItem, error)
 	// Batches 返回同库筛选后的批次列表，游标限定同库。
 	Batches(context.Context, DocumentScope, BatchFilter) ([]Batch, error)
 	// Batch 返回指定同库批次及统计。
@@ -93,8 +95,6 @@ type BatchWriter interface {
 	BatchByKey(context.Context, DocumentScope, string, string) (Batch, error)
 	// BatchChild 返回同库父批次已经创建的直接重试批次。
 	BatchChild(context.Context, DocumentScope, string) (Batch, error)
-	// BatchUpload 返回上传批次内同一幂等键登记的明细。
-	BatchUpload(context.Context, DocumentScope, string, string) (BatchItem, error)
 	// InsertBatch、InsertBatchItem 和 CloseBatch 在当前治理事务内写入批次关系。
 	InsertBatch(context.Context, Batch) error
 	InsertBatchItem(context.Context, BatchItem, time.Time) error

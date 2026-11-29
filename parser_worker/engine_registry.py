@@ -12,7 +12,7 @@ from parser.v1 import parser_pb2 as pb
 _ENGINE_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
 _EXTENSION = re.compile(r"\.[a-z0-9]{1,12}")
 
-MAX_FILE_BYTES = 16 << 20
+MAX_FILE_BYTES = 128 << 20  # 与 Go 的协议和安全上限保持一致。
 MAX_TEXT_BYTES = 2 << 20
 MAX_RESULT_BYTES = 12 << 20
 MAX_BLOCKS = 8000

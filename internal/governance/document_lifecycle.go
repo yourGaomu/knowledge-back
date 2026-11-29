@@ -25,7 +25,7 @@ func (s *DocumentService) UploadVersion(ctx context.Context, secret string, scop
 	if len(in.Data) == 0 {
 		return v, ErrValidation
 	}
-	if len(in.Data) > ingest.MaxFileBytes {
+	if int64(len(in.Data)) > s.FileLimit() {
 		return v, ErrFileSize
 	}
 	scope.KB = strings.ToLower(scope.KB)

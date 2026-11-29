@@ -65,7 +65,7 @@ func TestPostgresOwnerActivation(t *testing.T) {
 			if preexisting {
 				assertCount(t, ctx, pool, 1, `SELECT count(*) FROM documents WHERE id='legacy'`)
 			}
-			assertCount(t, ctx, pool, 10, `SELECT count(*) FROM knowledge_governance_migrations`)
+			assertCount(t, ctx, pool, 15, `SELECT count(*) FROM knowledge_governance_migrations`)
 			svc, err := governance.NewService(store)
 			if err != nil {
 				t.Fatal(err)

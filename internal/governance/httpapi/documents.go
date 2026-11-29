@@ -55,7 +55,8 @@ type documentVO struct {
 	ID           string             `json:"id"`                      // 文档 UUID。
 	KB           string             `json:"kb_id"`                   // 归属库 UUID。
 	Title        string             `json:"title"`                   // 文档标题。
-	Source       string             `json:"source_type"`             // 首期为文件上传。
+	Source       string             `json:"source_type"`             // 文件上传或公开 URL 导入。
+	SourceURL    string             `json:"source_url,omitempty"`    // 原始导入地址，已去除查询参数和片段。
 	Tags         []string           `json:"tags"`                    // 文档标签。
 	Current      *documentVersionVO `json:"current_version"`         // 最近生效的版本，撤下时仍可追溯。
 	Latest       documentVersionVO  `json:"latest_version"`          // 最新登记版本。
@@ -87,17 +88,19 @@ type uploadVO struct {
 }
 
 type attemptVO struct {
-	ID        string     `json:"id"`           // 尝试 UUID。
-	VersionID string     `json:"version_id"`   // 版本 UUID。
-	Number    int        `json:"number"`       // 版本内尝试编号。
-	Status    string     `json:"status"`       // 处理状态。
-	Trigger   string     `json:"trigger"`      // 上传、重试或恢复。
-	Queue     string     `json:"queue"`        // 轻解析队列。
-	Actor     userRef    `json:"triggered_by"` // 发起账号。
-	Started   *time.Time `json:"started_at"`   // 首次领取时间。
-	Finished  *time.Time `json:"finished_at"`  // 终态时间。
-	Stages    []struct{} `json:"stages"`       // 本期仅返回尝试级状态。
-	Stale     bool       `json:"stale"`        // 是否已被新的尝试替代。
+	ID                  string     `json:"id"`                    // 尝试 UUID。
+	VersionID           string     `json:"version_id"`            // 版本 UUID。
+	Number              int        `json:"number"`                // 版本内尝试编号。
+	Status              string     `json:"status"`                // 处理状态。
+	Trigger             string     `json:"trigger"`               // 上传、重试或恢复。
+	ParserStrategy      string     `json:"parser_strategy"`       // 本次尝试实际使用的解析策略。
+	ParserConfigVersion int64      `json:"parser_config_version"` // 创建尝试时的配置版本。
+	Queue               string     `json:"queue"`                 // 轻解析队列。
+	Actor               userRef    `json:"triggered_by"`          // 发起账号。
+	Started             *time.Time `json:"started_at"`            // 首次领取时间。
+	Finished            *time.Time `json:"finished_at"`           // 终态时间。
+	Stages              []struct{} `json:"stages"`                // 本期仅返回尝试级状态。
+	Stale               bool       `json:"stale"`                 // 是否已被新的尝试替代。
 }
 
 type locatorVO struct {
@@ -152,6 +155,14 @@ func (h *handler) registerDocuments(api *gin.RouterGroup) {
 	kb := api.Group("/spaces/:space/knowledge-bases/:kb")
 	httpserver.Read(kb, "/documents", h.documentsList)
 	kb.POST("/documents", h.uploadDocument)
+	if h.documents.Multipart != nil {
+		kb.POST("/upload-sessions", h.startUploadSession)
+		kb.PUT("/upload-sessions/:upload/parts/:part", h.uploadSessionPart)
+		kb.POST("/upload-sessions/:upload/complete", h.completeUploadSession)
+	}
+	if h.documents.URLFetcher != nil {
+		kb.POST("/documents/url", h.importDocumentURL)
+	}
 	httpserver.Read(kb, "/documents/:doc", h.documentDetail)
 	httpserver.Read(kb, "/documents/:doc/versions", h.documentVersions)
 	kb.POST("/documents/:doc/versions", h.uploadDocument)
@@ -172,8 +183,13 @@ func docScope(c *gin.Context) governance.DocumentScope {
 	return governance.DocumentScope{Space: c.Param("space"), KB: c.Param("kb")}
 }
 
-func documentUploadCaps() map[string]any {
-	return map[string]any{"max_file_bytes": ingest.MaxFileBytes, "allowed_extensions": []string{"txt", "md", "docx", "xlsx", "pdf"}, "max_files_per_batch": governance.BatchLimit, "max_concurrent_uploads": 2}
+func (h *handler) documentUploadCaps() map[string]any {
+	maxBytes := min(h.documents.FileLimit(), ingest.LegacyMaxFileBytes)
+	if h.documents.Multipart != nil {
+		maxBytes = h.documents.FileLimit()
+	}
+	return map[string]any{"max_file_bytes": maxBytes, "resumable": h.documents.Multipart != nil,
+		"part_bytes": governance.UploadPartBytes, "parallel_parts": governance.UploadParallel, "allowed_extensions": []string{"txt", "md", "docx", "xlsx", "pdf"}, "max_files_per_batch": governance.BatchLimit, "max_concurrent_uploads": 2}
 }
 
 // uploadDocument 接收单个 multipart file；创建允许 meta，换版允许人工修改确认字段。
@@ -194,7 +210,8 @@ func (h *handler) uploadDocument(c *gin.Context) {
 		h.replyError(w, r, 429, "rate_limited", "当前上传任务较多，请稍后再试")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, ingest.MaxFileBytes+(32<<10))
+	limit := min(h.documents.FileLimit(), ingest.LegacyMaxFileBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limit+(32<<10))
 	m, err := r.MultipartReader()
 	if err != nil {
 		h.fail(w, r, governance.ErrValidation)
@@ -225,12 +242,12 @@ func (h *handler) uploadDocument(c *gin.Context) {
 				h.fail(w, r, governance.ErrFileFormat)
 				return
 			}
-			in.Data, err = io.ReadAll(io.LimitReader(part, ingest.MaxFileBytes+1))
+			in.Data, err = io.ReadAll(io.LimitReader(part, limit+1))
 			if err != nil {
 				h.uploadReadError(w, r, err)
 				return
 			}
-			if len(in.Data) > ingest.MaxFileBytes {
+			if int64(len(in.Data)) > limit {
 				h.fail(w, r, governance.ErrFileSize)
 				return
 			}
@@ -416,7 +433,7 @@ func (h *handler) documentAttempts(c *gin.Context) {
 	}
 	out := make([]attemptVO, 0, len(items))
 	for _, a := range items {
-		out = append(out, attemptVO{ID: a.ID, VersionID: v.ID, Number: a.Number, Status: a.Status, Trigger: a.Trigger, Queue: "light", Actor: userDTORef(a.Actor), Started: a.StartedAt, Finished: a.FinishedAt, Stages: []struct{}{}, Stale: a.Number != v.Attempt})
+		out = append(out, attemptVO{ID: a.ID, VersionID: v.ID, Number: a.Number, Status: a.Status, Trigger: a.Trigger, ParserStrategy: a.ParserStrategyID, ParserConfigVersion: a.ParserConfigVersion, Queue: "light", Actor: userDTORef(a.Actor), Started: a.StartedAt, Finished: a.FinishedAt, Stages: []struct{}{}, Stale: a.Number != v.Attempt})
 	}
 	writeJSON(w, 200, out)
 }
@@ -523,7 +540,10 @@ func (h *handler) retryDocument(c *gin.Context) {
 }
 
 func (h *handler) docDTO(d governance.Document) documentVO {
-	out := documentVO{ID: d.ID, KB: d.Scope.KB, Title: d.Title, Source: "upload", Tags: d.Tags, Latest: versionDTO(d.Latest), MetadataSync: "synced", Creator: userDTORef(d.Creator), CreatedAt: d.CreatedAt.UTC(), UpdatedAt: d.UpdatedAt.UTC()}
+	out := documentVO{ID: d.ID, KB: d.Scope.KB, Title: d.Title, Source: "upload", SourceURL: d.SourceURL, Tags: d.Tags, Latest: versionDTO(d.Latest), MetadataSync: "synced", Creator: userDTORef(d.Creator), CreatedAt: d.CreatedAt.UTC(), UpdatedAt: d.UpdatedAt.UTC()}
+	if d.SourceURL != "" {
+		out.Source = "url"
+	}
 	// 1. 生效版本与最新版本独立；撤下后保留版本历史但不提供在线检索。
 	if d.Current != nil {
 		current := versionDTO(*d.Current)

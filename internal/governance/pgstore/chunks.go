@@ -160,7 +160,7 @@ const projectionJoin = ` FROM knowledge_chunk_projections p JOIN knowledge_docum
 // LoadChunkProjection 仅查找当前仍生效且没有更高发布写入代次的任务。
 func (t txStore) LoadChunkProjection(ctx context.Context, id, target string, at time.Time) (p governance.ChunkProjection, err error) {
 	err = t.db.WithContext(ctx).Raw(`SELECT p.attempt_id,p.target,p.request_id,p.epoch,v.space_id,v.kb_id,v.id,v.published_seq,c.id,c.ordinal,
-        COALESCE(c.edited_body,c.index_text),c.disabled_code IS NOT NULL,c.revision`+projectionJoin+` AND p.attempt_id=?`, target, at, id).Row().Scan(
+	        c.index_prefix || COALESCE(c.edited_body,c.body),c.disabled_code IS NOT NULL,c.revision`+projectionJoin+` AND p.attempt_id=?`, target, at, id).Row().Scan(
 		&p.ID, &p.Target, &p.Request, &p.Version.WriteEpoch, &p.Version.Scope.Space, &p.Version.Scope.KB, &p.Version.ID, &p.Version.PublishedSeq, &p.Chunk.ID, &p.Chunk.Ordinal, &p.Chunk.Text, &p.Chunk.Disabled, &p.Chunk.Revision)
 	return p, notFound(err)
 }

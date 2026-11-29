@@ -16,7 +16,7 @@ func TestSplitGroupsParagraphsButNotRepeatedHeading(t *testing.T) {
 	if err != nil || len(chunks) != 2 {
 		t.Fatalf("同名章节各生成一片: chunks=%v err=%v", chunks, err)
 	}
-	if !strings.Contains(chunks[0].Text, "超过三千元。\n由部门负责人审批") || !strings.HasPrefix(chunks[0].IndexText, "财务制度 > 差旅费\n") {
+	if !strings.Contains(chunks[0].Text, "超过三千元。\n由部门负责人审批") || chunks[0].IndexPrefix != "财务制度 > 差旅费\n" || !strings.HasPrefix(chunks[0].IndexText, chunks[0].IndexPrefix) {
 		t.Fatalf("正文或标题上下文丢失: %#v", chunks[0])
 	}
 	if got := chunks[0].Spans; len(got) != 3 || got[2] != (SourceSpan{3, 0, 9}) || chunks[1].Spans[0].BlockOrdinal != 4 {
@@ -63,11 +63,11 @@ func TestSplitIsolatesTablesAndKeepsRows(t *testing.T) {
 	if err != nil || len(chunks) != 3 {
 		t.Fatalf("预期三个整行切片，实际 %d: %v", len(chunks), err)
 	}
-	if chunks[1].Text != blocks[2].Text || chunks[1].IndexText != "金额 | 审批人\n"+blocks[2].Text ||
+	if chunks[1].Text != blocks[2].Text || chunks[1].IndexPrefix != "金额 | 审批人\n" || chunks[1].IndexText != chunks[1].IndexPrefix+blocks[2].Text ||
 		chunks[1].Source.Row != 4 || !reflect.DeepEqual(chunks[1].Spans, []SourceSpan{{3, 0, 500}}) {
 		t.Fatal("补表头不能改变续片的正文和来源")
 	}
-	if chunks[2].Text != "首行原件" || chunks[2].IndexText != "第1列 | 第2列\n首行原件" {
+	if chunks[2].Text != "首行原件" || chunks[2].IndexPrefix != "第1列 | 第2列\n" || chunks[2].IndexText != chunks[2].IndexPrefix+chunks[2].Text {
 		t.Fatal("无表头的首行应保留且不能沿用上一张表的表头")
 	}
 	parallel := []Block{blocks[0], makeRow(2, 1, "部门 | 负责人", true), blocks[1], makeRow(2, 2, "财务 | 张三", false)}

@@ -76,6 +76,20 @@ services:
       KNOWLEDGE_PARSER_ADDR: '127.0.0.1:50051'
       # Python gRPC 的内部调用令牌。
       KNOWLEDGE_PARSER_TOKEN: ${KNOWLEDGE_PARSER_TOKEN:?请设置解析令牌}
+      # 可选 OpenSandbox 控制面配置；全部填写后才注册沙盒解析策略。
+      KNOWLEDGE_OPENSANDBOX_ENDPOINT: ${KNOWLEDGE_OPENSANDBOX_ENDPOINT:-}
+      # OpenSandbox 控制面协议；只允许 http 或 https。
+      KNOWLEDGE_OPENSANDBOX_PROTOCOL: ${KNOWLEDGE_OPENSANDBOX_PROTOCOL:-http}
+      # OpenSandbox API Key，只传给 Go，不返回前端也不写入数据库。
+      KNOWLEDGE_OPENSANDBOX_API_KEY: ${KNOWLEDGE_OPENSANDBOX_API_KEY:-}
+      # 解析镜像必须内置 parser_worker/sandbox_task.py 约定入口。
+      KNOWLEDGE_OPENSANDBOX_IMAGE: ${KNOWLEDGE_OPENSANDBOX_IMAGE:-myai-knowledge-parser:python3.12-v1}
+      # 镜像内一次性解析脚本路径。
+      KNOWLEDGE_OPENSANDBOX_TASK: ${KNOWLEDGE_OPENSANDBOX_TASK:-/app/parser_worker/sandbox_task.py}
+      # 沙盒任务 TTL、内存和 CPU 限额。
+      KNOWLEDGE_OPENSANDBOX_TIMEOUT_SECONDS: ${KNOWLEDGE_OPENSANDBOX_TIMEOUT_SECONDS:-60}
+      KNOWLEDGE_OPENSANDBOX_MEMORY_MB: ${KNOWLEDGE_OPENSANDBOX_MEMORY_MB:-512}
+      KNOWLEDGE_OPENSANDBOX_CPU_COUNT: ${KNOWLEDGE_OPENSANDBOX_CPU_COUNT:-1}
       # 应用启动必需的独立开发令牌；Nginx 不开放开发路由。
       KNOWLEDGE_TEST_TOKEN: ${KNOWLEDGE_TEST_TOKEN:?请设置独立开发令牌}
       # 与浏览器地址一致，用于同源校验和邀请链接。
@@ -93,6 +107,10 @@ services:
       # 对象存储连接是否使用 TLS，以及签名所用区域。
       KNOWLEDGE_S3_TLS: ${KNOWLEDGE_S3_TLS:-true}
       KNOWLEDGE_S3_REGION: ${KNOWLEDGE_S3_REGION:-}
+      # 单个上传原件或文件直链的上限（MiB），允许 1–128。
+      KNOWLEDGE_MAX_FILE_MIB: ${KNOWLEDGE_MAX_FILE_MIB:-64}
+      # 单个公开静态网页的响应上限（MiB），允许 1–16。
+      KNOWLEDGE_URL_HTML_MIB: ${KNOWLEDGE_URL_HTML_MIB:-4}
       # 可选 OpenSearch HTTPS 地址与物理索引名称；两者一起留空则不启用 BM25。
       KNOWLEDGE_OPENSEARCH_URL: ${KNOWLEDGE_OPENSEARCH_URL:-}
       KNOWLEDGE_OPENSEARCH_BM25_INDEX: ${KNOWLEDGE_OPENSEARCH_BM25_INDEX:-}

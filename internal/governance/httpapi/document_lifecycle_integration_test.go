@@ -214,7 +214,8 @@ func TestPostgresDocumentLifecycleMigrationRetainsPublishedVersion(t *testing.T)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_withdrawal_cleanup WHERE document_id=? AND target='bm25_upgrade:fixture' AND NOT done`, withdrawn)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_document_attempts WHERE id=? AND status='cancelled' AND lease_id IS NULL AND lease_until IS NULL`, oldAttempt)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_document_versions WHERE id=? AND status='cancelled' AND error_code='document_withdrawn'`, inFlight)
-	assertCount(t, ctx, db, 10, `SELECT count(*) FROM knowledge_governance_migrations`)
+	assertCount(t, ctx, db, 15, `SELECT count(*) FROM knowledge_governance_migrations`)
+	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_documents WHERE id=? AND source_url IS NULL`, doc)
 	assertCount(t, ctx, db, 0, `SELECT count(*) FROM knowledge_batch_item_state`)
 }
 

@@ -15,7 +15,7 @@ import (
 	"myai-knowledge/internal/ingest"
 )
 
-const documentCols = `d.id,d.title,d.tags,d.created_by,du.display_name,d.created_at,d.updated_at,d.withdrawn_at,COALESCE(d.withdrawn_by::text,'') AS withdrawn_by,COALESCE(wu.display_name,'') AS withdrawer,d.withdrawal_reason,COALESCE(cv.id::text,'') AS current_id,COALESCE(rp.status,'') AS restore_state,COALESCE(d.restore_attempt_id::text,'') AS restore_id`
+const documentCols = `d.id,d.title,d.tags,d.created_by,du.display_name,d.created_at,d.updated_at,d.withdrawn_at,COALESCE(d.withdrawn_by::text,'') AS withdrawn_by,COALESCE(wu.display_name,'') AS withdrawer,d.withdrawal_reason,COALESCE(cv.id::text,'') AS current_id,COALESCE(rp.status,'') AS restore_state,COALESCE(d.restore_attempt_id::text,'') AS restore_id,COALESCE(d.source_url,'') AS source_url`
 const publishingExpr = `COALESCE(p.seq IS NOT NULL AND p.status='pending',false)`
 const publishStateExpr = `CASE WHEN d.withdrawn_at IS NOT NULL THEN 'withdrawn' WHEN cv.id IS NOT NULL THEN 'published' WHEN ` + publishingExpr + ` THEN 'publishing' ELSE 'pending' END`
 const formalVersionCols = `v.id,v.space_id,v.kb_id,v.document_id,v.number,v.filename,v.sha256,v.size_bytes,v.status,v.attempt,v.chunk_count,v.error_code,v.created_by,vu.display_name,v.created_at,
@@ -44,7 +44,7 @@ func scanDocument(row scanner, scope governance.DocumentScope) (governance.Docum
 	var at *time.Time
 	var withdrawal governance.DocumentWithdrawal
 	var current string
-	cols := []any{&d.ID, &d.Title, &tags, &d.Creator.ID, &d.Creator.DisplayName, &d.CreatedAt, &d.UpdatedAt, &at, &withdrawal.By.ID, &withdrawal.By.DisplayName, &withdrawal.Reason, &current, &d.RestoreState, &d.RestoreID}
+	cols := []any{&d.ID, &d.Title, &tags, &d.Creator.ID, &d.Creator.DisplayName, &d.CreatedAt, &d.UpdatedAt, &at, &withdrawal.By.ID, &withdrawal.By.DisplayName, &withdrawal.Reason, &current, &d.RestoreState, &d.RestoreID, &d.SourceURL}
 	if err := row.Scan(append(append(cols, versionCols(&d.Latest)...), &d.SearchTarget)...); err != nil {
 		return d, notFound(err)
 	}
@@ -73,11 +73,15 @@ func (t txStore) DocumentStats(ctx context.Context, space, kb, user string) (s g
 // Documents 返回指定范围与筛选条件的分页，多取一条供调用方判断是否存在下一页。
 func (t txStore) Documents(ctx context.Context, s governance.DocumentScope, f governance.DocumentFilter) ([]governance.Document, error) {
 	// 1. 发布筛选按生效版本判断；图谱仍未接通。
-	if !matches(f.Graph, "disabled") || !matches(f.Source, "upload") {
+	if !matches(f.Graph, "disabled") {
 		return []governance.Document{}, nil
 	}
 	where := `d.space_id=? AND d.kb_id=? AND strpos(lower(d.title),lower(?))>0`
 	args := []any{s.Space, s.KB, f.Query}
+	if len(f.Source) > 0 {
+		where += ` AND (CASE WHEN d.source_url IS NULL THEN 'upload' ELSE 'url' END) IN ?`
+		args = append(args, f.Source)
+	}
 	if f.Withdrawn {
 		where += ` AND d.withdrawn_at IS NOT NULL`
 	}
@@ -171,6 +175,26 @@ func (t txStore) Document(ctx context.Context, s governance.DocumentScope, id st
 	return items[0], err
 }
 
+// FindURLImport 读取同库、同创建人的幂等导入记录，返回当前文档摘要、原首版与请求指纹。
+func (t txStore) FindURLImport(ctx context.Context, s governance.DocumentScope, actorID, key string) (governance.Document, governance.DocumentVersion, string, error) {
+	var id, versionID, fingerprint string
+	err := t.db.WithContext(ctx).Raw(`SELECT d.id,v.id,d.url_import_fingerprint FROM knowledge_documents d
+	    JOIN knowledge_document_versions v ON v.document_id=d.id AND v.number=1
+	    WHERE d.space_id=? AND d.kb_id=? AND d.created_by=? AND d.url_import_key=?`, s.Space, s.KB, actorID, key).Row().Scan(&id, &versionID, &fingerprint)
+	if err != nil {
+		return governance.Document{}, governance.DocumentVersion{}, "", notFound(err)
+	}
+	d, err := t.Document(ctx, s, id)
+	if err != nil {
+		return d, governance.DocumentVersion{}, "", err
+	}
+	if d.Latest.ID == versionID {
+		return d, d.Latest, fingerprint, nil
+	}
+	v, err := t.DocumentVersion(ctx, s, versionID)
+	return d, v, fingerprint, err
+}
+
 const versionReadJoin = ` JOIN knowledge_accounts vu ON vu.id=v.created_by JOIN knowledge_documents d ON d.id=v.document_id ` + publicationJoin
 
 // loadCurrentVersions 在同一快照批量装配与最新版本不同的生效版本。
@@ -241,10 +265,10 @@ func (t txStore) DocumentVersion(ctx context.Context, s governance.DocumentScope
 	return v, notFound(err)
 }
 
-const attemptCols = `a.id,a.version_id,a.number,a.actor_id,au.display_name,au.status,a.request_id,a.trigger,a.status,a.created_at,a.started_at,a.finished_at,COALESCE(a.lease_id::text,''),a.lease_until`
+const attemptCols = `a.id,a.version_id,a.number,a.actor_id,au.display_name,au.status,a.request_id,a.trigger,a.parser_strategy_id,a.parser_config_version,a.status,a.created_at,a.started_at,a.finished_at,COALESCE(a.lease_id::text,''),a.lease_until`
 
 func attemptScan(a *governance.DocumentAttempt) []any {
-	return []any{&a.ID, &a.VersionID, &a.Number, &a.Actor.ID, &a.Actor.DisplayName, &a.Actor.Status, &a.RequestID, &a.Trigger, &a.Status, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.Lease, &a.LeaseUntil}
+	return []any{&a.ID, &a.VersionID, &a.Number, &a.Actor.ID, &a.Actor.DisplayName, &a.Actor.Status, &a.RequestID, &a.Trigger, &a.ParserStrategyID, &a.ParserConfigVersion, &a.Status, &a.CreatedAt, &a.StartedAt, &a.FinishedAt, &a.Lease, &a.LeaseUntil}
 }
 
 // DocumentAttempts 返回已鉴权版本的尝试历史。
@@ -324,7 +348,7 @@ func versionHashReleased(db *gorm.DB, v governance.DocumentVersion) (bool, error
 }
 
 // InsertDocument 在同一个治理写事务登记新文档及排队尝试；重复文件返回已有文档 ID。
-func (t txStore) InsertDocument(ctx context.Context, d governance.Document, a governance.DocumentAttempt) error {
+func (t txStore) InsertDocument(ctx context.Context, d governance.Document, a governance.DocumentAttempt, source *governance.URLImportSource) error {
 	db := t.db.WithContext(ctx)
 	tags, err := json.Marshal(d.Tags)
 	if err != nil {
@@ -332,7 +356,12 @@ func (t txStore) InsertDocument(ctx context.Context, d governance.Document, a go
 	}
 	// 1. 批次可以在重复后继续写跳过项；回滚到保存点，避免提交没有版本的文档。
 	return db.Transaction(func(savepoint *gorm.DB) error {
-		if err := savepoint.Exec(`INSERT INTO knowledge_documents(id,space_id,kb_id,title,tags,created_by,created_at,updated_at) VALUES(?,?,?,?,?::jsonb,?,?,?)`, d.ID, d.Scope.Space, d.Scope.KB, d.Title, string(tags), d.Creator.ID, d.CreatedAt, d.UpdatedAt).Error; err != nil {
+		var key, fingerprint string
+		if source != nil {
+			key, fingerprint = source.Key, source.Fingerprint
+		}
+		if err := savepoint.Exec(`INSERT INTO knowledge_documents(id,space_id,kb_id,title,tags,created_by,created_at,updated_at,source_url,url_import_key,url_import_fingerprint)
+		    VALUES(?,?,?,?,?::jsonb,?,?,?,NULLIF(?,''),NULLIF(?,'')::uuid,NULLIF(?,''))`, d.ID, d.Scope.Space, d.Scope.KB, d.Title, string(tags), d.Creator.ID, d.CreatedAt, d.UpdatedAt, d.SourceURL, key, fingerprint).Error; err != nil {
 			return err
 		}
 		return (txStore{savepoint}).InsertVersion(ctx, d.Latest, a)
@@ -400,7 +429,14 @@ func (t txStore) WithdrawDocument(ctx context.Context, s governance.DocumentScop
 }
 
 func insertAttempt(db *gorm.DB, a governance.DocumentAttempt) error {
-	return db.Exec(`INSERT INTO knowledge_document_attempts(id,version_id,number,actor_id,request_id,trigger,status,created_at) VALUES(?,?,?,?,?,?,?,?)`, a.ID, a.VersionID, a.Number, a.Actor.ID, a.RequestID, a.Trigger, a.Status, a.CreatedAt).Error
+	// 1. 旧调用方不需要感知策略切换，但新 Attempt 必须在同一事务内锁定当前快照。
+	if a.ParserStrategyID == "" || a.ParserConfigVersion < 1 {
+		if err := db.Raw(`SELECT active_strategy_id,version FROM knowledge_parser_settings WHERE singleton=true`).Row().Scan(&a.ParserStrategyID, &a.ParserConfigVersion); err != nil {
+			return err
+		}
+	}
+	// 2. 策略标识和配置版本与 Attempt 一起提交，后续 Worker 只信任这两个字段。
+	return db.Exec(`INSERT INTO knowledge_document_attempts(id,version_id,number,actor_id,request_id,trigger,parser_strategy_id,parser_config_version,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, a.ID, a.VersionID, a.Number, a.Actor.ID, a.RequestID, a.Trigger, a.ParserStrategyID, a.ParserConfigVersion, a.Status, a.CreatedAt).Error
 }
 
 // QueueRetry 将目标失败版本重新置为待处理，并写入新的尝试 ID。
@@ -459,14 +495,14 @@ func (t txStore) FinishAttempt(ctx context.Context, a governance.DocumentAttempt
 			blocks = append(blocks, map[string]any{"ordinal": i + 1, "body": x.Text, "source": x.Source, "structure": x.Structure})
 		}
 		for _, x := range c {
-			chunks = append(chunks, map[string]any{"id": uuid.NewString(), "ordinal": x.Ordinal, "body": x.Text, "source": x.Source, "source_spans": x.Spans, "index_text": x.IndexText})
+			chunks = append(chunks, map[string]any{"id": uuid.NewString(), "ordinal": x.Ordinal, "body": x.Text, "source": x.Source, "source_spans": x.Spans, "index_prefix": x.IndexPrefix, "index_text": x.IndexText})
 		}
 		for _, group := range []struct {
 			items []map[string]any
 			query string
 		}{
 			{blocks, `INSERT INTO knowledge_document_blocks(version_id,ordinal,body,source,structure) SELECT ?,ordinal,body,source,structure FROM jsonb_to_recordset(?::jsonb) AS x(ordinal int,body text,source jsonb,structure jsonb)`},
-			{chunks, `INSERT INTO knowledge_document_chunks(version_id,id,ordinal,body,source,source_spans,index_text) SELECT ?,id,ordinal,body,source,source_spans,index_text FROM jsonb_to_recordset(?::jsonb) AS x(id uuid,ordinal int,body text,source jsonb,source_spans jsonb,index_text text)`},
+			{chunks, `INSERT INTO knowledge_document_chunks(version_id,id,ordinal,body,source,source_spans,index_prefix,index_text) SELECT ?,id,ordinal,body,source,source_spans,index_prefix,index_text FROM jsonb_to_recordset(?::jsonb) AS x(id uuid,ordinal int,body text,source jsonb,source_spans jsonb,index_prefix text,index_text text)`},
 		} {
 			raw, err := json.Marshal(group.items)
 			if err != nil {

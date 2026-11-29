@@ -46,6 +46,7 @@ type Document struct {
 	ID           string              // 文档 UUID。
 	Scope        DocumentScope       // 归属空间和知识库。
 	Title        string              // 文档标题。
+	SourceURL    string              // 去除查询参数和片段的导入地址，上传原件时为空。
 	Tags         []string            // 文档的标签，不参与鉴权。
 	Creator      User                // 创建人摘要。
 	CreatedAt    time.Time           // 首次登记时间。
@@ -102,18 +103,20 @@ func (v DocumentVersion) ObjectKey() string {
 }
 
 type DocumentAttempt struct {
-	ID         string     // 队列唯一载荷：持久化尝试 UUID。
-	VersionID  string     // 所属版本 UUID。
-	Number     int        // 版本内尝试编号。
-	Actor      User       // 触发操作的当前账号摘要。
-	RequestID  string     // 受理请求关联 UUID。
-	Trigger    string     // upload、retry、reparse 或复用既有产物的 restore。
-	Status     string     // 尝试状态。
-	CreatedAt  time.Time  // 入队登记时间。
-	StartedAt  *time.Time // 领取时间。
-	FinishedAt *time.Time // 结束时间。
-	Lease      string     // 本次领取的随机标识。
-	LeaseUntil *time.Time // 租约的截止时间。
+	ID                  string     // 队列唯一载荷：持久化尝试 UUID。
+	VersionID           string     // 所属版本 UUID。
+	Number              int        // 版本内尝试编号。
+	Actor               User       // 触发操作的当前账号摘要。
+	RequestID           string     // 受理请求关联 UUID。
+	Trigger             string     // upload、retry、reparse 或复用既有产物的 restore。
+	ParserStrategyID    string     // 本次尝试锁定的解析策略，不随管理员切换改变。
+	ParserConfigVersion int64      // 创建尝试时的解析配置版本，用于复现和审计。
+	Status              string     // 尝试状态。
+	CreatedAt           time.Time  // 入队登记时间。
+	StartedAt           *time.Time // 领取时间。
+	FinishedAt          *time.Time // 结束时间。
+	Lease               string     // 本次领取的随机标识。
+	LeaseUntil          *time.Time // 租约的截止时间。
 }
 
 type DocumentUpload struct {
@@ -145,6 +148,9 @@ type DerivedBlock struct {
 }
 
 type DocumentReader interface {
+	UploadSessionReader
+	// FindURLImport 按知识库、创建人和导入键返回文档、首版及请求摘要。无记录返回 ErrNotFound。
+	FindURLImport(ctx context.Context, scope DocumentScope, actorID, key string) (Document, DocumentVersion, string, error)
 	// Documents 返回同库筛选页，多取一条判断是否存在下一页。
 	Documents(context.Context, DocumentScope, DocumentFilter) ([]Document, error)
 	// Document 返回同库的文档与最新版本，或 ErrNotFound。
@@ -162,6 +168,7 @@ type DocumentReader interface {
 }
 
 type DocumentWriter interface {
+	UploadSessionWriter
 	// InsertVersion 将新版及解析尝试登记在原文档下，重复哈希时返回已有文档。
 	InsertVersion(ctx context.Context, v DocumentVersion, a DocumentAttempt) error
 	// WithdrawDocument 将已授权的文档标为撤下；不会删除原件或搜索投影。
@@ -171,7 +178,7 @@ type DocumentWriter interface {
 	// AbortRestore 中止恢复、清理部分投影并释放预留；必须持有治理写锁。
 	AbortRestore(context.Context, Publication, DocumentVersion, string, time.Time) error
 	// InsertDocument 在当前事务登记文档、首版及首次尝试；重哈希返回当前库内的文档 ID。
-	InsertDocument(context.Context, Document, DocumentAttempt) error
+	InsertDocument(ctx context.Context, d Document, a DocumentAttempt, source *URLImportSource) error
 	// QueueRetry 登记新的尝试并重置失败版本；重哈希或非失败状态返回冲突。
 	QueueRetry(context.Context, DocumentVersion, DocumentAttempt) error
 	// LoadAttempt 按全局尝试 UUID 回查持久化任务和关联版本。
@@ -191,9 +198,13 @@ type DocumentObjects interface {
 }
 
 type DocumentService struct {
-	Auth          *Service        // 已组装的治理服务，复用会话及写事务。
-	Objects       DocumentObjects // 正式原件对象适配器。
-	RestoreTarget string          // 已配置清理及恢复的物理索引身份；未配置不受理恢复。
+	Auth          *Service         // 已组装的治理服务，复用会话及写事务。
+	Objects       DocumentObjects  // 正式原件对象适配器。
+	Multipart     MultipartObjects // 受控 S3 原生分片适配器，未组装时分片入口关闭。
+	MaxFileBytes  int64            // 部署配置允许的正式文件大小，0 时使用默认值。
+	URLHTMLBytes  int64            // 部署配置允许的公开网页下载字节数。
+	URLFetcher    URLFetcher       // 公网抓取适配器，未设置时关闭 URL 导入。
+	RestoreTarget string           // 已配置清理及恢复的物理索引身份；未配置不受理恢复。
 }
 
 // CheckUpload 检查会话是否能写入指定库，用于读取上传正文前的快速拒绝。
@@ -203,50 +214,65 @@ func (s *DocumentService) CheckUpload(ctx context.Context, secret string, scope 
 
 // Upload 保存有界原件，复查当前写权限后原子登记文档、版本、尝试及审计。
 func (s *DocumentService) Upload(ctx context.Context, secret string, scope DocumentScope, request string, in DocumentUpload) (Document, error) {
+	d, _, err := s.upload(ctx, secret, scope, request, in, nil)
+	return d, err
+}
+
+func (s *DocumentService) upload(ctx context.Context, secret string, scope DocumentScope, request string, in DocumentUpload, source *URLImportSource) (Document, DocumentVersion, error) {
 	var d Document
+	var registered DocumentVersion
 	// 1. 校验入口权限和有界文件，生成不会覆盖历史对象的独立键。
 	if err := s.CheckUpload(ctx, secret, scope); err != nil {
-		return d, err
+		return d, registered, err
 	}
 	// 对象键以 PostgreSQL 返回的 UUID 格式为准，避免不同大小写导致读取不到原件。
 	scope.Space, scope.KB = strings.ToLower(scope.Space), strings.ToLower(scope.KB)
 	if !ingest.SupportedFilename(in.Filename) {
-		return d, ErrFileFormat
+		return d, registered, ErrFileFormat
 	}
 	if len(in.Data) == 0 {
-		return d, ErrValidation
+		return d, registered, ErrValidation
 	}
-	if len(in.Data) > ingest.MaxFileBytes {
-		return d, ErrFileSize
+	if int64(len(in.Data)) > s.FileLimit() {
+		return d, registered, ErrFileSize
 	}
 	if (in.BatchID != "" && !kbUUID(in.BatchID)) || (in.UploadKey != "" && !kbUUID(in.UploadKey)) {
-		return d, ErrValidation
+		return d, registered, ErrValidation
 	}
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = in.Filename
 	}
 	if !kbText(title, 255) {
-		return d, ErrValidation
+		return d, registered, ErrValidation
 	}
 	meta := KnowledgeBase{Tags: []string{}}
 	if err := applyKBMutation(&meta, KBMutation{Tags: &in.Tags}); err != nil {
-		return d, err
+		return d, registered, err
 	}
 	at, id := now(), uuid.NewString()
 	sum := sha256.Sum256(in.Data)
 	v := DocumentVersion{ID: uuid.NewString(), DocumentID: id, Scope: scope, Number: 1, Filename: in.Filename, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(in.Data)), Status: "queued", Attempt: 1, CreatedAt: at}
 	if err := s.Objects.Put(ctx, v.ObjectKey(), in.Data); err != nil {
-		return d, err
+		return d, registered, err
 	}
 	// 2. 远程写入不占数据库事务，提交前再次验证权限；DB 约束原子防同库并发重复。
 	d = Document{ID: id, Scope: scope, Title: title, Tags: meta.Tags, CreatedAt: at, UpdatedAt: at, Latest: v}
 	newObject := true
 	var duplicate DuplicateDocumentError
 	err := s.write(ctx, secret, scope, false, func(tx Tx, actor User) error {
+		// 2.1 对抓取期间已成功登记的同键请求，复用原结果并回收本次暂存对象。
+		if source != nil && source.Key != "" {
+			prior, version, err := lookupURLImport(ctx, tx, scope, actor.ID, source.Key, source.Fingerprint)
+			if !errors.Is(err, ErrNotFound) {
+				newObject = false
+				d, registered = prior, version
+				return err
+			}
+		}
 		var item BatchItem
 		if in.BatchID != "" {
-			// 2.1 同事务校验批次归属、文件幂等、容量及关闭状态。
+			// 2.2 同事务校验批次归属、文件幂等、容量及关闭状态。
 			b, err := tx.Batch(ctx, scope, in.BatchID)
 			if err != nil {
 				return err
@@ -289,11 +315,14 @@ func (s *DocumentService) Upload(ctx context.Context, secret string, scope Docum
 		}
 		d.Creator, d.Latest.Creator = actor, actor
 		a := DocumentAttempt{ID: uuid.NewString(), VersionID: v.ID, Number: 1, Actor: actor, RequestID: request, Trigger: "upload", Status: "queued", CreatedAt: at}
-		if err := tx.InsertDocument(ctx, d, a); err != nil {
+		if source != nil {
+			d.SourceURL = source.URL
+		}
+		if err := tx.InsertDocument(ctx, d, a, source); err != nil {
 			if in.BatchID == "" || !errors.As(err, &duplicate) {
 				return err
 			}
-			// 2.2 重复项只登记批次明细；存储已回滚空文档和版本写入。
+			// 2.3 重复项只登记批次明细；存储已回滚空文档和版本写入。
 			newObject = false
 			item.DocumentID, item.VersionID = duplicate.DocumentID, ""
 			return tx.InsertBatchItem(ctx, item, at)
@@ -304,20 +333,25 @@ func (s *DocumentService) Upload(ctx context.Context, secret string, scope Docum
 				return err
 			}
 		}
-		return tx.AuditKB(ctx, actor.ID, scope.Space, scope.KB, request, "doc.upload", id, map[string]any{"version_id": v.ID, "attempt_id": a.ID})
+		action := "doc.upload"
+		if source != nil {
+			action = "doc.import_url"
+			registered = d.Latest
+		}
+		return tx.AuditKB(ctx, actor.ID, scope.Space, scope.KB, request, action, id, map[string]any{"version_id": v.ID, "attempt_id": a.ID})
 	})
 	// 3. 仅在确定未提交时删除暂存原件；连接中断下的未知提交结果不能误删已登记对象。
 	if !newObject || errors.As(err, &duplicate) || errors.Is(err, ErrBatchState) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnauthenticated) {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		if cleanupErr := s.Objects.Remove(cleanup, v.ObjectKey()); cleanupErr != nil {
-			return Document{}, cleanupErr
+			return Document{}, DocumentVersion{}, cleanupErr
 		}
 	}
 	if err == nil && duplicate.DocumentID != "" {
-		return Document{}, duplicate
+		return Document{}, DocumentVersion{}, duplicate
 	}
-	return d, err
+	return d, registered, err
 }
 
 // List 返回当前库的文档分页数据；未获内容授权时不查询文档。
@@ -463,6 +497,10 @@ func registerRetry(ctx context.Context, tx Tx, scope DocumentScope, id, request 
 }
 
 func (s *DocumentService) read(ctx context.Context, secret string, scope DocumentScope, op string, fn func(KBReader) error) error {
+	return s.readWithActor(ctx, secret, scope, op, func(r KBReader, _ User) error { return fn(r) })
+}
+
+func (s *DocumentService) readWithActor(ctx context.Context, secret string, scope DocumentScope, op string, fn func(KBReader, User) error) error {
 	return s.Auth.kbRead(ctx, secret, scope.Space, func(r KBReader, actor User, m Membership) error {
 		kb, err := scopedKB(ctx, r, scope.Space, scope.KB, actor.ID, m.Role, false)
 		if err != nil {
@@ -471,7 +509,7 @@ func (s *DocumentService) read(ctx context.Context, secret string, scope Documen
 		if (op == "download" && !kb.Access.Download) || (op == "write" && (m.Role == Viewer || kb.Status != Active)) {
 			return ErrForbidden
 		}
-		return fn(r)
+		return fn(r, actor)
 	})
 }
 

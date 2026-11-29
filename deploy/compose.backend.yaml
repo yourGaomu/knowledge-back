@@ -1,0 +1,168 @@
+# 后端生产部署：只拉取 GHCR 镜像，不在目标服务器构建源码。
+name: myai-knowledge-backend
+
+services:
+  # 回环入口承接主机反向代理；Go 和 Python 继续仅监听共享网络命名空间的 loopback。
+  edge:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    restart: unless-stopped
+    init: true
+    ports:
+      # 仅允许宿主机反向代理访问；不要改成公网监听。
+      - "127.0.0.1:${KNOWLEDGE_API_PORT:-8091}:8080"
+    volumes:
+      - ./nginx-backend.conf:/etc/nginx/conf.d/default.conf:ro
+    extra_hosts:
+      # 解析器沙盒访问使用的 Docker 宿主机别名。
+      - "host.docker.internal:host-gateway"
+    networks:
+      - data
+      - sandbox-control
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # 常驻 Python gRPC 解析器；与 Go、入口代理共享 loopback 网络命名空间。
+  parser:
+    image: ${KNOWLEDGE_PARSER_IMAGE:?请设置 KNOWLEDGE_PARSER_IMAGE}
+    pull_policy: always
+    restart: unless-stopped
+    init: true
+    network_mode: service:edge
+    depends_on:
+      edge:
+        condition: service_started
+    environment:
+      KNOWLEDGE_PARSER_ADDR: "127.0.0.1:50051"
+      KNOWLEDGE_PARSER_TOKEN: ${KNOWLEDGE_PARSER_TOKEN:?请设置解析服务令牌}
+    healthcheck:
+      test: [CMD, python, check-parser.py]
+      interval: 20s
+      timeout: 4s
+      retries: 5
+      start_period: 15s
+
+  # Go API 与 Asynq Worker；数据库迁移随服务启动执行。
+  api:
+    image: ${KNOWLEDGE_API_IMAGE:?请设置 KNOWLEDGE_API_IMAGE}
+    pull_policy: always
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGINT
+    stop_grace_period: 45s
+    network_mode: service:edge
+    depends_on:
+      edge:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      parser:
+        condition: service_healthy
+    environment:
+      # PostgreSQL 保存权威业务状态。
+      KNOWLEDGE_DATABASE_URL: postgresql://knowledge:${POSTGRES_PASSWORD:?请设置数据库口令}@postgres:5432/knowledge?sslmode=disable
+      # Redis 仅承载 Asynq 队列。
+      KNOWLEDGE_REDIS_ADDR: "redis:6379"
+      KNOWLEDGE_REDIS_DB: "0"
+      # 保持回环监听，由 edge 代理转发。
+      KNOWLEDGE_HTTP_ADDR: "127.0.0.1:8091"
+      KNOWLEDGE_PARSER_ADDR: "127.0.0.1:50051"
+      KNOWLEDGE_PARSER_TOKEN: ${KNOWLEDGE_PARSER_TOKEN:?请设置解析服务令牌}
+      KNOWLEDGE_TEST_TOKEN: ${KNOWLEDGE_TEST_TOKEN:?请设置独立开发令牌}
+      KNOWLEDGE_CONSOLE_ORIGIN: ${KNOWLEDGE_CONSOLE_ORIGIN:?请设置管理端完整 Origin}
+      KNOWLEDGE_BOOTSTRAP_ADMIN_EMAIL: ${KNOWLEDGE_BOOTSTRAP_ADMIN_EMAIL:-}
+      KNOWLEDGE_BOOTSTRAP_ADMIN_PASSWORD: ${KNOWLEDGE_BOOTSTRAP_ADMIN_PASSWORD:-}
+
+      # 使用已有的 S3/MinIO，不在本 Compose 中创建或修改对象存储。
+      KNOWLEDGE_S3_ENDPOINT: ${KNOWLEDGE_S3_ENDPOINT:?请设置 S3/MinIO 地址}
+      KNOWLEDGE_S3_BUCKET: ${KNOWLEDGE_S3_BUCKET:-knowledge}
+      KNOWLEDGE_S3_ACCESS_KEY: ${KNOWLEDGE_S3_ACCESS_KEY:?请设置 S3 访问密钥 ID}
+      KNOWLEDGE_S3_SECRET_KEY: ${KNOWLEDGE_S3_SECRET_KEY:?请设置 S3 私密密钥}
+      KNOWLEDGE_S3_TLS: ${KNOWLEDGE_S3_TLS:-true}
+      KNOWLEDGE_S3_REGION: ${KNOWLEDGE_S3_REGION:-us-east-1}
+      # 单个上传原件或文件直链的上限（MiB），允许 1–128。
+      KNOWLEDGE_MAX_FILE_MIB: ${KNOWLEDGE_MAX_FILE_MIB:-64}
+      # 单个公开静态网页的响应上限（MiB），允许 1–16。
+      KNOWLEDGE_URL_HTML_MIB: ${KNOWLEDGE_URL_HTML_MIB:-4}
+
+      # 可选 OpenSearch；留空时关闭 BM25 发布和检索。
+      KNOWLEDGE_OPENSEARCH_URL: ${KNOWLEDGE_OPENSEARCH_URL:-}
+      KNOWLEDGE_OPENSEARCH_BM25_INDEX: ${KNOWLEDGE_OPENSEARCH_BM25_INDEX:-}
+      KNOWLEDGE_OPENSEARCH_USER: ${KNOWLEDGE_OPENSEARCH_USER:-}
+      KNOWLEDGE_OPENSEARCH_PASSWORD: ${KNOWLEDGE_OPENSEARCH_PASSWORD:-}
+
+      # OpenSandbox 独立部署；未填写 API Key 时后端不会注册沙盒策略。
+      KNOWLEDGE_OPENSANDBOX_ENDPOINT: ${KNOWLEDGE_OPENSANDBOX_ENDPOINT:-}
+      KNOWLEDGE_OPENSANDBOX_PROTOCOL: ${KNOWLEDGE_OPENSANDBOX_PROTOCOL:-http}
+      KNOWLEDGE_OPENSANDBOX_API_KEY: ${KNOWLEDGE_OPENSANDBOX_API_KEY:-}
+      # 私有 GHCR 镜像拉取凭证只传给 OpenSandbox 控制面，不传入临时沙盒。
+      KNOWLEDGE_OPENSANDBOX_IMAGE_USERNAME: ${KNOWLEDGE_OPENSANDBOX_IMAGE_USERNAME:-}
+      KNOWLEDGE_OPENSANDBOX_IMAGE_PASSWORD: ${KNOWLEDGE_OPENSANDBOX_IMAGE_PASSWORD:-}
+      KNOWLEDGE_OPENSANDBOX_IMAGE: ${KNOWLEDGE_OPENSANDBOX_IMAGE:-${KNOWLEDGE_PARSER_IMAGE}}
+      KNOWLEDGE_OPENSANDBOX_TASK: ${KNOWLEDGE_OPENSANDBOX_TASK:-/app/parser_worker/sandbox_task.py}
+      KNOWLEDGE_OPENSANDBOX_TIMEOUT_SECONDS: ${KNOWLEDGE_OPENSANDBOX_TIMEOUT_SECONDS:-60}
+      KNOWLEDGE_OPENSANDBOX_MEMORY_MB: ${KNOWLEDGE_OPENSANDBOX_MEMORY_MB:-512}
+      KNOWLEDGE_OPENSANDBOX_CPU_COUNT: ${KNOWLEDGE_OPENSANDBOX_CPU_COUNT:-1}
+    volumes:
+      # 仅 Go 后端持久化应用日志。
+      - api_logs:/app/log
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --max-time, "2", http://127.0.0.1:8091/healthz]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 25s
+
+  # PostgreSQL 是业务元数据和任务状态的权威存储。
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: knowledge
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置数据库口令}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, knowledge, -d, knowledge]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  # Redis 只服务于 Asynq，使用 AOF，禁止自动淘汰队列数据。
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes", --appendfsync, everysec, --maxmemory-policy, noeviction]
+    volumes:
+      - redis_data:/data
+    networks:
+      - data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+networks:
+  # PostgreSQL、Redis 和 API 的私有业务网络。
+  data:
+    name: myai-knowledge-data
+    driver: bridge
+  # OpenSandbox 控制面专用网络，仅 edge 与 OpenSandbox Server 加入。
+  sandbox-control:
+    name: myai-knowledge-sandbox-control
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  api_logs:

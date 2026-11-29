@@ -107,6 +107,53 @@ type AdminSpace struct {
 	KBs     int     // 空间内未删除的知识库数量。
 }
 
+const (
+	MCPToolListKnowledgeBases = "list_knowledge_bases" // 列出当前 Token 可访问的知识库。
+	MCPToolSearchKnowledge    = "search_knowledge"     // 在授权知识库中检索证据。
+	MCPToolReadSource         = "read_source"          // 读取单个当前有效 Chunk 的来源正文。
+	MCPToolReadChunkContext   = "read_chunk_context"   // 读取单个 Chunk 的有限邻接上下文。
+)
+
+var MCPReadOnlyTools = []string{MCPToolListKnowledgeBases, MCPToolSearchKnowledge, MCPToolReadSource, MCPToolReadChunkContext}
+
+type MCPTokenScope struct {
+	Mode  string   `json:"mode"`   // all 或 selected；all 按调用时的当前授权计算。
+	KBIDs []string `json:"kb_ids"` // selected 模式下允许访问的知识库 UUID。
+}
+
+type MCPToken struct {
+	ID                 string        `json:"id"`                     // MCP Token UUID。
+	SpaceID            string        `json:"space_id"`               // 固定归属的空间 UUID。
+	Name               string        `json:"name"`                   // 管理端显示名称。
+	Prefix             string        `json:"prefix"`                 // 脱敏后的 Token 前缀。
+	Scope              MCPTokenScope `json:"kb_scope"`               // 服务端计算知识库范围的声明。
+	Tools              []string      `json:"tools"`                  // 允许调用的只读工具名。
+	RateLimitPerMinute int           `json:"rate_limit_per_minute"`  // 单 Token 每分钟调用上限。
+	MaxResponseTokens  int           `json:"max_response_tokens"`    // 单次响应预算。
+	Status             string        `json:"status"`                 // active、revoked 或 expired。
+	ExpiresAt          *time.Time    `json:"expires_at,omitempty"`   // 可选过期时间。
+	LastUsedAt         *time.Time    `json:"last_used_at,omitempty"` // 最近一次成功认证时间。
+	Owner              User          `json:"owner"`                  // Token 实际权限主体。
+	CreatedBy          User          `json:"created_by"`             // 签发人，V1 与 Owner 相同。
+	CreatedAt          time.Time     `json:"created_at"`             // 创建时间。
+	UpdatedAt          time.Time     `json:"updated_at"`             // 最近一次配置或状态变化时间。
+}
+
+type MCPTokenMutation struct {
+	Name               string        // Token 名称。
+	Scope              MCPTokenScope // 知识库范围声明。
+	Tools              []string      // 只读工具白名单。
+	RateLimitPerMinute int           // 每分钟调用上限。
+	MaxResponseTokens  int           // 单次响应预算。
+	ExpiresInDays      *int          // 创建时使用；nil 表示不设置过期时间。
+}
+
+type MCPTokenSecret struct {
+	Token       MCPToken `json:"token"`        // 不含完整密钥的 Token 元数据。
+	Secret      string   `json:"secret"`       // 仅创建或轮换响应返回一次。
+	EndpointURL string   `json:"endpoint_url"` // MCP Streamable HTTP 地址。
+}
+
 // Store defines read operations and the transaction boundary the use cases need.
 type Store interface {
 	// ReadKB 在同一个只读快照执行授权和查询；返回回调或数据库错误。
@@ -127,6 +174,12 @@ type Store interface {
 	ListMembers(ctx context.Context, space, after, query, role string, limit int) ([]Member, error)
 	// ListMemberInvites returns management metadata scoped to the allowed non-owner roles.
 	ListMemberInvites(ctx context.Context, space string, roles []string) ([]Invite, error)
+	// MCPTokenByDigest 通过 Bearer Token 摘要读取状态，不返回明文密钥。
+	MCPTokenByDigest(ctx context.Context, digest []byte, at time.Time) (MCPToken, error)
+	// MCPTokenByID 读取指定空间的 Token 管理信息。
+	MCPTokenByID(ctx context.Context, space, id string) (MCPToken, error)
+	// MCPTokens 列出当前空间的 Token，mine 为 true 时只返回签发人自己的 Token。
+	MCPTokens(ctx context.Context, space, user string, mine bool) ([]MCPToken, error)
 }
 
 // Tx is the repository view available inside a governance write transaction.
@@ -150,6 +203,18 @@ type Tx interface {
 	FindAccount(ctx context.Context, email string) (Account, error)
 	// CreateSession persists a digest for the user until expiry; it handles no cookie data.
 	CreateSession(ctx context.Context, user string, digest []byte, expiry time.Time) error
+	// CreateMCPToken 在 Token 元数据与独立会话摘要之间建立原子绑定。
+	CreateMCPToken(ctx context.Context, token MCPToken, digest []byte) error
+	// UpdateMCPToken 修改 Token 声明范围和展示配置。
+	UpdateMCPToken(ctx context.Context, token MCPToken) error
+	// RotateMCPToken 替换摘要并立即删除旧的 MCP 会话。
+	RotateMCPToken(ctx context.Context, space, id string, digest []byte, token MCPToken) error
+	// RevokeMCPToken 吊销 Token 并删除其独立会话。
+	RevokeMCPToken(ctx context.Context, space, id string, at time.Time) error
+	// TouchMCPToken 更新最近使用时间，不改变权限事实。
+	TouchMCPToken(ctx context.Context, id string, at time.Time) error
+	// MCPTokenByID 在写事务内读取指定空间的 Token 管理信息。
+	MCPTokenByID(ctx context.Context, space, id string) (MCPToken, error)
 	// Space reads a space by UUID or returns ErrNotFound.
 	Space(ctx context.Context, id string) (Space, error)
 	// CreateSpace inserts a pending space or returns a database error.

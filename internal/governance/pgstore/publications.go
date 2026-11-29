@@ -48,7 +48,7 @@ func (t txStore) NextProjectionEpoch(ctx context.Context) (int64, error) {
 // PublicationChunks 返回当前完整作用域内指定版本的确定性切片批次。
 func (t txStore) PublicationChunks(ctx context.Context, v governance.DocumentVersion, after, limit int) ([]governance.PublicationChunk, error) {
 	var chunks []governance.PublicationChunk
-	err := t.db.WithContext(ctx).Raw(`SELECT c.id,c.ordinal,COALESCE(c.edited_body,c.index_text) AS text,c.disabled_code IS NOT NULL AS disabled,c.revision FROM knowledge_document_chunks c
+	err := t.db.WithContext(ctx).Raw(`SELECT c.id,c.ordinal,c.index_prefix || COALESCE(c.edited_body,c.body) AS text,c.disabled_code IS NOT NULL AS disabled,c.revision FROM knowledge_document_chunks c
 	    JOIN knowledge_document_versions v ON v.id=c.version_id WHERE v.id=? AND v.space_id=? AND v.kb_id=? AND c.ordinal>?
 	    ORDER BY c.ordinal LIMIT ?`, v.ID, v.Scope.Space, v.Scope.KB, after, limit).Scan(&chunks).Error
 	return chunks, err

@@ -56,7 +56,14 @@ func (t txStore) DeleteMember(ctx context.Context, space, user string) error {
 	if result.Error == nil && result.RowsAffected != 1 {
 		return governance.ErrNotFound
 	}
-	return result.Error
+	if result.Error != nil {
+		return result.Error
+	}
+	// 1. 成员移除与其个人 MCP Token、独立会话在同一治理事务内撤销。
+	if err := t.db.WithContext(ctx).Exec(`UPDATE knowledge_mcp_tokens SET status='revoked',updated_at=now() WHERE space_id=? AND owner_id=? AND status='active'`, space, user).Error; err != nil {
+		return err
+	}
+	return t.db.WithContext(ctx).Exec(`DELETE FROM knowledge_sessions WHERE digest IN (SELECT session_digest FROM knowledge_mcp_tokens WHERE space_id=? AND owner_id=?)`, space, user).Error
 }
 
 func (t txStore) RevokeIssuerInvites(ctx context.Context, space, issuer string, roles []string) error {

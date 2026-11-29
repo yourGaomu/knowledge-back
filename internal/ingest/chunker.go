@@ -162,7 +162,7 @@ func appendTextChunks(out []Chunk, blocks []Block, offset int) []Chunk {
 		text := string(body[start:end])
 		if len(spans) > 0 && strings.TrimSpace(text) != "" {
 			source := blocks[spans[0].BlockOrdinal-offset-1].Source
-			out = append(out, Chunk{Ordinal: len(out) + 1, Text: text, Source: source, Spans: spans, IndexText: heading + text})
+			out = append(out, Chunk{Ordinal: len(out) + 1, Text: text, Source: source, Spans: spans, IndexPrefix: heading, IndexText: heading + text})
 		}
 		if end == len(body) {
 			break
@@ -248,7 +248,7 @@ func appendTableChunks(out []Chunk, rows []Block, offset int, headers []string) 
 			return nil, ErrChunkLimit
 		}
 		text := strings.Join(body, "\n")
-		out = append(out, Chunk{Ordinal: len(out) + 1, Text: text, Source: rows[start].Source, Spans: spans, IndexText: prefix + text})
+		out = append(out, Chunk{Ordinal: len(out) + 1, Text: text, Source: rows[start].Source, Spans: spans, IndexPrefix: prefix, IndexText: prefix + text})
 		start += len(body)
 	}
 	return out, nil

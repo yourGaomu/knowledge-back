@@ -21,10 +21,11 @@ const DocumentTask = "knowledge:parse-formal-document"
 const DocumentQueue = "knowledge-documents"
 
 type DocumentWorker struct {
-	Service *DocumentService // 使用治理存储读取当前权限与尝试。
-	Parser  ingest.Parser    // Python gRPC 解析适配器。
-	Chunker ingest.Chunker   // 当前部署的结构感知切片策略。
-	Logger  *slog.Logger     // 日志工厂的任务记录器。
+	Service  *DocumentService      // 使用治理存储读取当前权限与尝试。
+	Parser   ingest.Parser         // 迁移前或未设置快照时使用的默认解析适配器。
+	Resolver ingest.ParserResolver // 按 Attempt 快照选择解析策略，不做隐式回退。
+	Chunker  ingest.Chunker        // 当前部署的结构感知切片策略。
+	Logger   *slog.Logger          // 日志工厂的任务记录器。
 }
 
 type AttemptSource interface {
@@ -87,7 +88,7 @@ func (w DocumentWorker) Handle(ctx context.Context, task *asynq.Task) (result er
 	w.Logger.Info("开始解析文档", "event", "documents.parse_started", "attempt_id", a.ID, "request_id", a.RequestID)
 	// 2. 原件读取和 gRPC 解析均在数据库事务外执行。
 	parseCtx, cancel := context.WithTimeout(ctx, ingest.ParserTimeout)
-	blocks, chunks, code := w.parse(parseCtx, v)
+	blocks, chunks, code := w.parse(parseCtx, a, v)
 	cancel()
 	// 3. 事务内二次核验权限、尝试及租约，原子提交派生产物。
 	err = w.Service.Auth.store.InWrite(ctx, func(tx Tx) error {
@@ -158,7 +159,7 @@ func canProcessDocument(ctx context.Context, tx Tx, actor User, scope DocumentSc
 }
 
 // parse 校验并解析版本原件，返回 IR、切片和可公开的失败码。
-func (w DocumentWorker) parse(ctx context.Context, v DocumentVersion) ([]ingest.Block, []ingest.Chunk, string) {
+func (w DocumentWorker) parse(ctx context.Context, a DocumentAttempt, v DocumentVersion) ([]ingest.Block, []ingest.Chunk, string) {
 	// 1. 读取原件并验证登记的长度及摘要。
 	data, err := w.Service.Objects.Get(ctx, v.ObjectKey())
 	if err != nil {
@@ -168,8 +169,18 @@ func (w DocumentWorker) parse(ctx context.Context, v DocumentVersion) ([]ingest.
 	if int64(len(data)) != v.Size || hex.EncodeToString(sum[:]) != v.SHA256 {
 		return nil, nil, "original_integrity"
 	}
-	// 2. 解析原件后，在 Go 内对有序结构块执行切片。
-	blocks, err := w.Parser.Parse(ctx, v.Filename, data)
+	// 2. 按创建 Attempt 时保存的策略快照解析；策略故障不得静默改用另一实现。
+	parser := w.Parser
+	if w.Resolver != nil {
+		parser, err = w.Resolver.Resolve(ctx, a.ParserStrategyID)
+		if err != nil {
+			return nil, nil, "parser_strategy_unavailable"
+		}
+	}
+	if parser == nil {
+		return nil, nil, "parser_strategy_unavailable"
+	}
+	blocks, err := parser.Parse(ctx, v.Filename, data)
 	if status.Code(err) == codes.InvalidArgument {
 		return nil, nil, "invalid_document"
 	}

@@ -24,10 +24,12 @@ import (
 	"myai-knowledge/internal/httpserver"
 	"myai-knowledge/internal/ingest"
 	"myai-knowledge/internal/logfactory"
+	"myai-knowledge/internal/multipartstore"
 	"myai-knowledge/internal/opensearch"
 	"myai-knowledge/internal/postgresdb"
 	"myai-knowledge/internal/registry"
 	"myai-knowledge/internal/retrieval"
+	"myai-knowledge/internal/urlimport"
 	parserv1 "myai-knowledge/parser/v1"
 )
 
@@ -137,7 +139,43 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		return safeStartupError("配置对象存储", err)
 	}
 	objects := ingest.S3{Client: client, Bucket: os.Getenv("KNOWLEDGE_S3_BUCKET")}
-	documents := &governance.DocumentService{Auth: governanceService, Objects: objects}
+	// 3.1 先装配常驻 gRPC 和可选 OpenSandbox 策略，数据库配置只保存当前选择，不保存密钥。
+	connection, err := grpc.NewClient(parserAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return safeStartupError("配置解析服务", err)
+	}
+	defer connection.Close()
+	grpcParser := ingest.GRPCParser{Client: parserv1.NewParserClient(connection), Token: parserToken}
+	sandboxConfig, sandboxConfigured, err := ingest.OpenSandboxConfigFromEnv()
+	if err != nil {
+		return safeStartupError("读取 OpenSandbox 配置", err)
+	}
+	var sandboxParser *ingest.OpenSandboxParser
+	if sandboxConfigured {
+		sandboxParser, err = ingest.NewOpenSandboxParser(sandboxConfig)
+		if err != nil {
+			return safeStartupError("配置 OpenSandbox 解析策略", err)
+		}
+	}
+	parserRouter, err := ingest.NewParserRouter(grpcParser, sandboxParser)
+	if err != nil {
+		return safeStartupError("注册解析策略", err)
+	}
+	parserController, err := ingest.NewParserController(governanceStore, parserRouter)
+	if err != nil {
+		return safeStartupError("初始化解析策略控制器", err)
+	}
+	fileMiB, err := readMiBLimit("KNOWLEDGE_MAX_FILE_MIB", 64, 128)
+	if err != nil {
+		return err
+	}
+	htmlMiB, err := readMiBLimit("KNOWLEDGE_URL_HTML_MIB", 4, 16)
+	if err != nil {
+		return err
+	}
+	documents := &governance.DocumentService{Auth: governanceService, Objects: objects,
+		MaxFileBytes: fileMiB << 20, URLHTMLBytes: htmlMiB << 20,
+		Multipart: multipartstore.S3{Client: client, Bucket: objects.Bucket}, URLFetcher: urlimport.New(fileMiB<<20, htmlMiB<<20)}
 	// 3.1 正式发布和检索共用同一个经过校验的索引实例；未配置时两项能力均关闭。
 	var reports []func() []registry.Report
 	sink, reportBM25, err := configurePublisher(ctx)
@@ -164,14 +202,6 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		chunkProjector = &governance.ChunkProjectionWorker{Auth: governanceService, Index: sink, Logger: factory.Logger("chunk.projection")}
 		search = &governance.SearchService{Auth: governanceService, Index: sink, Fusion: fusion}
 	}
-	if err := httpapi.Register(routes, governanceService, getEnv("KNOWLEDGE_CONSOLE_ORIGIN", "http://127.0.0.1:5173"), factory.Logger("governance"), documents, search); err != nil {
-		return err
-	}
-	connection, err := grpc.NewClient(parserAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return safeStartupError("配置解析服务", err)
-	}
-	defer connection.Close()
 	redis := asynq.RedisClientOpt{Addr: os.Getenv("KNOWLEDGE_REDIS_ADDR"), DB: redisDB,
 		Username: os.Getenv("KNOWLEDGE_REDIS_USER"), Password: os.Getenv("KNOWLEDGE_REDIS_PASSWORD")}
 	queue := asynq.NewClient(redis)
@@ -180,7 +210,6 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		return safeStartupError("连接 Redis", err)
 	}
 	workerLogger := factory.Logger("ingest.worker")
-	parser := ingest.GRPCParser{Client: parserv1.NewParserClient(connection), Token: parserToken}
 	chunkers, err := ingest.NewChunkerRegistry()
 	if err != nil {
 		return safeStartupError("注册切片策略", err)
@@ -190,8 +219,11 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		return safeStartupError("装配切片策略", err)
 	}
 	reports = append(reports, chunkers.Reports)
-	worker := ingest.Worker{Repo: repository, Objects: objects, Parser: parser, Chunker: chunker, Logger: workerLogger}
-	documentWorker := governance.DocumentWorker{Service: documents, Parser: parser, Chunker: chunker, Logger: factory.Logger("documents.worker")}
+	worker := ingest.Worker{Repo: repository, Objects: objects, Parser: grpcParser, Chunker: chunker, Logger: workerLogger}
+	documentWorker := governance.DocumentWorker{Service: documents, Parser: grpcParser, Resolver: parserRouter, Chunker: chunker, Logger: factory.Logger("documents.worker")}
+	if err := httpapi.Register(routes, governanceService, getEnv("KNOWLEDGE_CONSOLE_ORIGIN", "http://127.0.0.1:5173"), factory.Logger("governance"), documents, search, parserController); err != nil {
+		return err
+	}
 	// 4. 发布默认关闭；仅运维明确指定且验证通过的物理索引才启用。
 	queues := map[string]int{"knowledge-ingest": 1, governance.DocumentQueue: 1}
 	if publisher != nil {
@@ -238,7 +270,7 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	observeStopped := make(chan struct{})
 	go func() {
 		defer close(observeStopped)
-		observeFactories(dispatcherContext, factory.Logger("extensions"), sink, parser, reports)
+		observeFactories(dispatcherContext, factory.Logger("extensions"), sink, grpcParser, reports)
 	}()
 	defer func() { stopDispatcher(); <-observeStopped }()
 	documentStopped := make(chan struct{})
@@ -247,6 +279,12 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		documentWorker.Dispatch(dispatcherContext, governanceStore, queue)
 	}()
 	defer func() { stopDispatcher(); <-documentStopped }()
+	uploadStopped := make(chan struct{})
+	go func() {
+		defer close(uploadStopped)
+		documents.SweepUploads(dispatcherContext, governanceStore, factory.Logger("documents.uploads"))
+	}()
+	defer func() { stopDispatcher(); <-uploadStopped }()
 	if publisher != nil {
 		publicationStopped := make(chan struct{})
 		go func() {
@@ -267,7 +305,7 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 
 	api := ingest.API{Repo: repository, Objects: objects, Token: apiToken, SpaceID: spaceID, KnowledgeBaseID: libraryID, Logger: factory.Logger("ingest.http")}
 	api.Register(routes)
-	server := http.Server{Handler: routes, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second}
+	server := http.Server{Handler: routes, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 85 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	factory.Logger("knowledge").Info("知识服务开始监听", "event", "knowledge.listening", "address", listener.Addr().String(), "space", spaceID, "knowledge_base", libraryID)
@@ -303,6 +341,18 @@ func safeStartupError(step string, err error) error {
 		return nil
 	}
 	return fmt.Errorf("%s失败（%T）", step, err)
+}
+
+func readMiBLimit(key string, fallback, max int64) (int64, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	size, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || size < 1 || size > max {
+		return 0, fmt.Errorf("配置 %s 必须为 1 到 %d MiB 的整数", key, max)
+	}
+	return size, nil
 }
 
 func getEnv(key, fallback string) string {

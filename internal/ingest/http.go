@@ -85,7 +85,7 @@ func (h API) upload(c *gin.Context) {
 	}
 
 	// 2. 限制上传大小，只接受一个支持格式的文件。
-	r.Body = http.MaxBytesReader(w, r.Body, MaxFileBytes+(64<<10))
+	r.Body = http.MaxBytesReader(w, r.Body, LegacyMaxFileBytes+(64<<10))
 	reader, err := r.MultipartReader()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "请使用 multipart/form-data 上传文件")
@@ -101,8 +101,8 @@ func (h API) upload(c *gin.Context) {
 		writeError(w, http.StatusUnsupportedMediaType, "支持 TXT、Markdown、DOCX、XLSX 和文本版 PDF")
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(part, MaxFileBytes+1))
-	if len(data) > MaxFileBytes {
+	data, err := io.ReadAll(io.LimitReader(part, LegacyMaxFileBytes+1))
+	if len(data) > LegacyMaxFileBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "文件最大 16 MiB")
 		return
 	}
