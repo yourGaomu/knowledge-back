@@ -639,7 +639,7 @@ V1 对检索过滤采用最终一致。索引同步期间，刚满足条件的�
 - 文件解析、切片和来源定位的后续核查见 [WeKnora 切片源码调研与落地建议](weknora-chunking-source-study.md)。该篇使用用户提供的 `baseline/WeKnora` 快照 `c3786353b`，记录实际调用链、我方实现缺口和验证结果，不替换此前的调研快照或改变已确认的 V1 范围。
 - WeKnora 固定版本：commit `3b36d23dcb729987f64b1a6e054354a90048b3ee`，版本 `0.9.1`；公开仓库为 Tencent/WeKnora。调研时源码临时检出位置为 `C:\Users\mcymn\AppData\Local\Temp\weknora-source-study-2026-11-26`，该 Temp 路径并非长期共享位置；需要精确复核时按 commit 重新检出。
 - 以下原有 RAG 设计和源码位于 MyAI 应用仓库 `D:\Go_All\myai`。设计文档包括 `doc/RAG_ARCHITECTURE_DESIGN.md`、`doc/FEATURE_RAG_INDEXING_IMPLEMENTATION.md`、`doc/FEATURE_RAG_RETRIEVAL_IMPLEMENTATION.md`、`doc/FEATURE_RAG_DOCUMENT_PROCESSING_IMPLEMENTATION.md`、`doc/FEATURE_AI_MEMORY_IMPLEMENTATION.md`；入口/装配 `core/App.go`；知识域 `core/domain/knowledge/`、`core/application/knowledge/`、`core/port/knowledge/`、`core/adapter/persistence/mongo/knowledge/`、`core/adapter/vectorstore/`、`document_processor/`。
-- MyAI Knowledge 管理端页面和开发版入库链路已落地。功能进度、启动方式、工程约束和授权工作分别见 [仓库 README](../README.md)、[前端实施记录](../front/docs/04-tasks.md)、[实施决策](implementation-decisions.md) 和 [权限方案](access-control.md)。
+- MyAI Knowledge 管理端页面和开发版入库链路已落地。功能进度、启动方式、工程约束和授权工作分别见 [后端 README](../back/README.md)、[前端实施记录](../front/docs/04-tasks.md)、[实施决策](implementation-decisions.md) 和 [权限方案](access-control.md)。
 
 ## 附录 A：来源
 

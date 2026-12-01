@@ -7,23 +7,11 @@ on:
     tags:
       - "back-v*"
     paths:
-      - "cmd/**"
-      - "internal/**"
-      - "parser/**"
-      - "parser_worker/**"
-      - "deploy/**"
-      - "Dockerfile"
-      - "compose.yaml"
+      - "back/**"
       - ".github/workflows/publish-backend-images.yml"
   pull_request:
     paths:
-      - "cmd/**"
-      - "internal/**"
-      - "parser/**"
-      - "parser_worker/**"
-      - "deploy/**"
-      - "Dockerfile"
-      - "compose.yaml"
+      - "back/**"
       - ".github/workflows/publish-backend-images.yml"
   workflow_dispatch:
 
@@ -45,28 +33,32 @@ jobs:
       - name: 安装 Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+          go-version-file: back/go.mod
+          cache-dependency-path: back/go.sum
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: parser_worker/requirements.txt
+          cache-dependency-path: back/parser_worker/requirements.txt
 
       - name: 下载 Go 依赖
+        working-directory: back
         run: go mod download
 
       - name: 运行 Go 测试与静态检查
+        working-directory: back
         run: |
           go test ./...
           go vet ./...
 
       - name: 安装 Python 解析器依赖
+        working-directory: back
         run: python -m pip install -r parser_worker/requirements.txt
 
       - name: 运行 Python 解析器测试
+        working-directory: back
         run: python -m unittest discover -s parser_worker -v
 
   publish:
@@ -113,8 +105,8 @@ jobs:
       - name: 构建并推送镜像
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: ./Dockerfile
+          context: ./back
+          file: ./back/Dockerfile
           target: ${{ matrix.target }}
           platforms: linux/amd64
           push: true

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"os/signal"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -92,6 +94,19 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	redisDB, err := strconv.Atoi(os.Getenv("KNOWLEDGE_REDIS_DB"))
 	if err != nil || redisDB < 0 {
 		return errors.New("KNOWLEDGE_REDIS_DB 无效")
+	}
+	redisTLS, err := strconv.ParseBool(getEnv("KNOWLEDGE_REDIS_TLS", "false"))
+	if err != nil {
+		return errors.New("KNOWLEDGE_REDIS_TLS 无效")
+	}
+	var redisTLSConfig *tls.Config
+	if redisTLS {
+		redisTLSConfig, err = newRedisTLSConfig(os.Getenv("KNOWLEDGE_REDIS_ADDR"), os.Getenv("KNOWLEDGE_REDIS_SERVER_NAME"))
+		if err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(os.Getenv("KNOWLEDGE_REDIS_SERVER_NAME")) != "" {
+		return errors.New("配置 KNOWLEDGE_REDIS_SERVER_NAME 前必须启用 KNOWLEDGE_REDIS_TLS")
 	}
 	s3TLS, err := strconv.ParseBool(getEnv("KNOWLEDGE_S3_TLS", "true"))
 	if err != nil {
@@ -203,7 +218,7 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		search = &governance.SearchService{Auth: governanceService, Index: sink, Fusion: fusion}
 	}
 	redis := asynq.RedisClientOpt{Addr: os.Getenv("KNOWLEDGE_REDIS_ADDR"), DB: redisDB,
-		Username: os.Getenv("KNOWLEDGE_REDIS_USER"), Password: os.Getenv("KNOWLEDGE_REDIS_PASSWORD")}
+		Username: os.Getenv("KNOWLEDGE_REDIS_USER"), Password: os.Getenv("KNOWLEDGE_REDIS_PASSWORD"), TLSConfig: redisTLSConfig}
 	queue := asynq.NewClient(redis)
 	defer queue.Close()
 	if err := queue.Ping(); err != nil {
@@ -371,6 +386,23 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		defer cancel()
 		return safeStartupError("停止 HTTP 服务", server.Shutdown(shutdown))
 	}
+}
+
+// newRedisTLSConfig 为 Redis TLS 连接创建带主机名校验的客户端配置。
+// 入参：addr 为 Redis 的 host:port；serverName 为可选的证书校验主机名覆盖值。
+// 出参：最低 TLS 版本为 1.2 的配置；地址格式错误时返回不含凭证的配置错误。
+func newRedisTLSConfig(addr, serverName string) (*tls.Config, error) {
+	// 1. 从 Redis 地址读取默认证书主机名，要求地址包含明确端口。
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || strings.TrimSpace(host) == "" {
+		return nil, errors.New("启用 Redis TLS 时 KNOWLEDGE_REDIS_ADDR 必须使用 host:port 格式")
+	}
+	// 2. 允许托管 Redis 使用独立证书域名，但始终启用系统 CA 和主机名校验。
+	name := strings.TrimSpace(serverName)
+	if name == "" {
+		name = host
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, ServerName: name}, nil
 }
 
 // configurePublisher 从运维配置解析一个物理 BM25 适配器；没有配置时不启用发布或检索。

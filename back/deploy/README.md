@@ -1,6 +1,6 @@
 # 后端与 OpenSandbox 部署
 
-本目录提供两个独立 Compose：`compose.backend.yaml` 部署 MyAI 后端；`compose.opensandbox.yaml` 部署 OpenSandbox。后端 Go API 与 Python gRPC Parser 是两个独立进程，因此 GitHub Actions 会发布两个 GHCR 镜像。后端服务器只需拉取镜像，不需要源码、Go 或 Python 构建环境。
+本目录提供两个独立 Compose：`compose.backend.yaml` 部署 MyAI 后端及其独立 PostgreSQL、Redis；`compose.opensandbox.yaml` 部署 OpenSandbox。后端 Go API 与 Python gRPC Parser 是两个独立进程，因此 GitHub Actions 会发布两个 GHCR 镜像。后端服务器只需拉取镜像，不需要源码、Go 或 Python 构建环境。
 
 ## 镜像工作流
 
@@ -17,9 +17,10 @@
 ## 部署顺序
 
 1. 安装 Docker Engine 和 Docker Compose Plugin，并确保服务器能拉取 GHCR 镜像。
-2. 从仓库取出 `deploy/`，复制 `.env.example` 为 `.env`，填写所有必填项和强随机密钥。不要提交 `.env`。
-3. 确认后端反向代理可访问宿主机 `127.0.0.1:8091`。本 Compose 的 `edge` 不直接暴露公网。
-4. 启动后端：
+2. 从仓库的 `back/` 目录取出 `deploy/`，复制 `.env.example` 为 `.env`，填写镜像、对象存储、OpenSandbox 和强随机密钥。不要提交 `.env`。
+3. 确认服务器已存在 `web_net`、`minio_net`、`opensearch_default`、`neo4j_default` 和 `myai-knowledge-sandbox-control` Docker 网络。外部 Nginx 容器加入 `web_net`，使用 `knowledge-edge:8080` 作为后端上游；宿主机本地诊断仍可使用 `127.0.0.1:8091`。后端入口不直接暴露公网。
+4. PostgreSQL、Redis 会由 `compose.backend.yaml` 创建在 `myai-knowledge-data` 私有网络中，不发布宿主机端口；数据库和队列数据分别保存到 `postgres_data`、`redis_data` 卷。
+5. 启动后端：
 
 ```bash
 cd deploy
@@ -28,8 +29,8 @@ docker compose --env-file .env -f compose.backend.yaml up -d
 docker compose --env-file .env -f compose.backend.yaml ps
 ```
 
-5. 如要启用 OpenSandbox，先检查 `/etc/docker/daemon.json` 或 `docker network inspect bridge` 确认 Docker bridge gateway。默认配置为 `172.17.0.1`；不同则同步修改 `opensandbox.toml` 中的 `publish_host`。
-6. 启动 OpenSandbox：
+6. 如要启用 OpenSandbox，先检查 `/etc/docker/daemon.json` 或 `docker network inspect bridge` 确认 Docker bridge gateway。默认配置为 `172.17.0.1`；不同则同步修改 `opensandbox.toml` 中的 `publish_host`。
+7. 启动 OpenSandbox：
 
 ```bash
 docker compose --env-file .env -f compose.opensandbox.yaml pull
@@ -69,4 +70,4 @@ docker compose --env-file .env -f compose.backend.yaml pull
 docker compose --env-file .env -f compose.backend.yaml up -d
 ```
 
-此命令不重建镜像；PostgreSQL、Redis、日志和 OpenSandbox 数据位于 Compose named volume，普通容器重建会保留数据。不要使用 `docker compose down -v`，除非确实要删除这些数据卷。
+此命令不重建镜像；PostgreSQL、Redis、API 日志和 OpenSandbox 元数据位于 Compose named volume，普通容器重建会保留本地数据。不要使用 `docker compose down -v`，除非确实要删除数据库、队列、日志或 OpenSandbox 数据卷。

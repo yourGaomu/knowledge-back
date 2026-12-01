@@ -2,9 +2,10 @@
 name: myai-knowledge-backend
 
 services:
-  # 回环入口承接主机反向代理；Go 和 Python 继续仅监听共享网络命名空间的 loopback。
+  # 后端入口供外层 Nginx 通过 web_net 访问；Go 和 Python 只监听共享命名空间的 loopback。
   edge:
     image: nginxinc/nginx-unprivileged:1.28-alpine
+    container_name: knowledge-edge
     restart: unless-stopped
     init: true
     ports:
@@ -16,13 +17,18 @@ services:
       # 解析器沙盒访问使用的 Docker 宿主机别名。
       - "host.docker.internal:host-gateway"
     networks:
+      # PostgreSQL、Redis 与 Go API 共用的私有业务网络。
       - data
+      # 外层 Nginx 可通过 web_net 上的 knowledge-edge:8080 转发请求。
+      - web
+      # Go API 使用此网络访问现有 MinIO。
+      - minio
+      # 检索配置启用时，Go API 通过此网络访问现有 OpenSearch。
+      - opensearch
+      # 图谱功能启用时，Go API 通过此网络访问现有 Neo4j。
+      - neo4j
+      # Go API 通过此专用网络调用独立部署的 OpenSandbox。
       - sandbox-control
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
 
   # 常驻 Python gRPC 解析器；与 Go、入口代理共享 loopback 网络命名空间。
   parser:
@@ -67,7 +73,12 @@ services:
       KNOWLEDGE_DATABASE_URL: postgresql://knowledge:${POSTGRES_PASSWORD:?请设置数据库口令}@postgres:5432/knowledge?sslmode=disable
       # Redis 仅承载 Asynq 队列。
       KNOWLEDGE_REDIS_ADDR: "redis:6379"
-      KNOWLEDGE_REDIS_DB: "0"
+      KNOWLEDGE_REDIS_DB: "${KNOWLEDGE_REDIS_DB:-0}"
+      KNOWLEDGE_REDIS_USER: "${KNOWLEDGE_REDIS_USER:-}"
+      KNOWLEDGE_REDIS_PASSWORD: "${KNOWLEDGE_REDIS_PASSWORD:-}"
+      # 独立 Compose 内网默认不启用 TLS；未来切换到 TLS Redis 时可覆盖。
+      KNOWLEDGE_REDIS_TLS: "${KNOWLEDGE_REDIS_TLS:-false}"
+      KNOWLEDGE_REDIS_SERVER_NAME: "${KNOWLEDGE_REDIS_SERVER_NAME:-}"
       # 保持回环监听，由 edge 代理转发。
       KNOWLEDGE_HTTP_ADDR: "127.0.0.1:8091"
       KNOWLEDGE_PARSER_ADDR: "127.0.0.1:50051"
@@ -117,15 +128,17 @@ services:
       retries: 5
       start_period: 25s
 
-  # PostgreSQL 是业务元数据和任务状态的权威存储。
+  # PostgreSQL 只服务于当前 RAG 实例，不与其他项目共享数据库目录。
   postgres:
     image: postgres:17-bookworm
     restart: unless-stopped
     environment:
+      # 初始化 RAG 专用数据库和角色；密码只来自部署目录的 .env。
       POSTGRES_DB: knowledge
       POSTGRES_USER: knowledge
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置数据库口令}
     volumes:
+      # PostgreSQL 业务数据持久化，普通重建不会清空数据。
       - postgres_data:/var/lib/postgresql/data
     networks:
       - data
@@ -136,12 +149,14 @@ services:
       retries: 20
       start_period: 10s
 
-  # Redis 只服务于 Asynq，使用 AOF，禁止自动淘汰队列数据。
+  # Redis 只服务于当前 RAG 实例的 Asynq 队列，不发布宿主机端口。
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
+    # 开启 AOF；队列空间禁止自动淘汰，避免任务被静默删除。
     command: [redis-server, --appendonly, "yes", --appendfsync, everysec, --maxmemory-policy, noeviction]
     volumes:
+      # Redis 队列数据持久化。
       - redis_data:/data
     networks:
       - data
@@ -153,16 +168,37 @@ services:
       start_period: 5s
 
 networks:
-  # PostgreSQL、Redis 和 API 的私有业务网络。
+  # PostgreSQL、Redis 和 RAG API 的私有业务网络。
   data:
     name: myai-knowledge-data
     driver: bridge
+    internal: true
+
+  # 外部 Nginx 容器所在网络；仅通过 Docker 网络访问后端入口。
+  web:
+    external: true
+    name: web_net
+  # 复用服务器上已有的 MinIO 网络。
+  minio:
+    external: true
+    name: minio_net
+  # 复用服务器上已有的 OpenSearch 网络。
+  opensearch:
+    external: true
+    name: opensearch_default
+  # 复用服务器上已有的 Neo4j 网络。
+  neo4j:
+    external: true
+    name: neo4j_default
   # OpenSandbox 控制面专用网络，仅 edge 与 OpenSandbox Server 加入。
   sandbox-control:
+    external: true
     name: myai-knowledge-sandbox-control
-    driver: bridge
 
 volumes:
+  # PostgreSQL 权威业务数据。
   postgres_data:
+  # Redis Asynq 队列数据。
   redis_data:
+  # Go API 日志。
   api_logs:

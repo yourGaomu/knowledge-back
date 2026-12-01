@@ -6,4 +6,4 @@
 - V1 纳入文档换版与紧急撤下、批量上传与重解析并支持只重试失败项、版本内单 Chunk 修订/停用与恢复。上传新版和同原件重解析均生成新版本，提交前提示已有人工修订和停用，历史修改留在原版本。Chunk 拆分合并、目录树、数据源增量同步、解析试跑和批量导出列入后续迭代。
 - BYOK 在平台批准的模型端点范围配置模型和密钥。空间外发默认关闭。管理端按模型能力展示将发送的内容，空间可以使用企业内网模型端点。出站固定到经过验证的目的 IP，关闭重定向；外部地址禁止回环/私网/链路本地/metadata，内网地址需显式登记。API Key 采用含版本和 space/provider AAD 的信封加密。
 
-角色矩阵、邀请流程、受限库与 MCP 撤权见 [V1 用户、空间与权限](access-control.md)。元数据异步投影、同库文件去重范围、中文实体匹配及其他 V1 工程约束见 [实施决策](implementation-decisions.md)。完整产品范围和调研记录见 [WeKnora 调研及项目方案](WEKNORA_DEEP_STUDY_AND_RAG_PROJECT_PLAN.md)。管理端实施进度见 [前端任务记录](../front/docs/04-tasks.md)。当前可运行范围见 [仓库 README](../README.md)。
+角色矩阵、邀请流程、受限库与 MCP 撤权见 [V1 用户、空间与权限](access-control.md)。元数据异步投影、同库文件去重范围、中文实体匹配及其他 V1 工程约束见 [实施决策](implementation-decisions.md)。完整产品范围和调研记录见 [WeKnora 调研及项目方案](WEKNORA_DEEP_STUDY_AND_RAG_PROJECT_PLAN.md)。管理端实施进度见 [前端任务记录](../front/docs/04-tasks.md)。当前后端可运行范围见 [后端 README](../back/README.md)。

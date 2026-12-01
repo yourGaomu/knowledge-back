@@ -1,39 +1,46 @@
-# MyAI Knowledge 后端
+# MyAI Knowledge
 
-本仓库只包含后端。Go 提供 REST、权限校验、文档入库和异步任务；Python 通过内部 gRPC 执行文档解析。管理端独立构建和部署，本仓库不包含前端源码或静态页面。
+MyAI Knowledge 采用前后端分目录管理：
 
-## Docker Compose
-
-在仓库根目录配置 `.env`，具体用途见 [环境模板](.env.example)。接入已有的 MinIO/S3，提前创建私有 bucket 并配置专用凭证。数据库口令和两个独立令牌使用随机 ASCII 字母数字。空库需要初始化管理员时，成对配置管理员邮箱和密码。
-
-```sh
-docker compose config --quiet
-docker compose up -d --build
-docker compose ps
-curl --fail http://127.0.0.1:8181/healthz
+```text
+myai-knowledge/
+├── back/       # Go/Python 后端、部署文件和后端测试
+├── front/      # React 管理端
+├── doc/        # 产品方案、架构决策和联调记录
+├── baseline/   # 上游项目研究源码（不参与本项目构建）
+└── .github/    # 仓库级 GitHub Actions 工作流
 ```
 
-默认只有 API 网关绑定宿主机 `127.0.0.1:8181`。它只代理 `/api/v1/` 和 `/healthz`，不提供管理页面，不开放开发接口 `/v1`。Go 和 Python 仅监听共享容器网络命名空间的回环地址，PostgreSQL 和 Redis 没有宿主机端口映射。
+## 后端
 
-管理端应通过其同源代理把 `/api/v1/` 转发给后端网关。`KNOWLEDGE_CONSOLE_ORIGIN` 填浏览器实际访问的管理页面 Origin（例如本地 `http://127.0.0.1:5173`），不要填后端网关地址；非回环 Origin 必须使用 HTTPS。若独立部署的管理端代理无法访问后端宿主机回环地址，应另行配置私有连接，不应直接把后端端口开放到公网。
+后端工程位于 [`back/`](back/)，包含 Go API、Python 文档解析器、Docker 构建文件、Compose 部署文件和后端测试。
 
-### 可选 OpenSearch
-
-可在 `.env` 填写已有实例的地址和物理索引。仅本地联调可用下列覆盖文件启动单节点 OpenSearch 并初始化 BM25 索引；此实例未开启认证且不发布端口。Docker Linux 宿主机的 `vm.max_map_count` 至少应为 `262144`。
-
-```sh
-docker compose -f compose.yaml -f compose.search.yaml config --quiet
-docker compose -f compose.yaml -f compose.search.yaml up -d --build
-```
-
-Go 日志位于 `api_logs` 卷的 `/app/log/log.txt`。如果现有环境曾用含前端 `web` 服务的编排启动，先用原 Compose 文件停止旧环境，再用本仓库启动。需要改映射端口时，使用本仓库的 `KNOWLEDGE_API_PORT`。保留相同 Compose 项目名可继续使用原数据卷；不要对需保留的数据执行 `down -v`。
-
-## 本地验证
-
-使用 Go 1.26 和 Python 3.12。在 Python 虚拟环境中安装 [解析依赖](parser_worker/requirements.txt)，然后运行：
-
-```sh
+```powershell
+cd back
 go test ./...
 go vet ./...
 python -m unittest discover -s parser_worker -v
 ```
+
+生产部署说明见 [`back/deploy/README.md`](back/deploy/README.md)。后端镜像由仓库级 GitHub Actions 构建并发布到 GHCR。
+
+## 前端
+
+管理端位于 [`front/`](front/)，使用独立的 Node.js 工程、环境变量和部署配置。
+
+```powershell
+cd front
+npm install
+npm run lint
+npm run typecheck
+npm run test
+npm run build
+```
+
+## 方案与研究资料
+
+- [V1 决策记录](doc/v1-baseline.md)
+- [实施决策](doc/implementation-decisions.md)
+- [用户、空间与权限方案](doc/access-control.md)
+- [WeKnora 调研及 RAG 项目方案](doc/WEKNORA_DEEP_STUDY_AND_RAG_PROJECT_PLAN.md)
+- [前端接力实施记录](front/docs/04-tasks.md)

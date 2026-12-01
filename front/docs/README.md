@@ -12,7 +12,7 @@
 | V1 决策记录 | [V1 决策记录](../../doc/v1-baseline.md) | 一页版范围 |
 | 实施决策 | [实施决策](../../doc/implementation-decisions.md) | 索引、发布、预览、图谱、MCP、BYOK、Chunk 版本规则 |
 | 用户、空间与权限 | [V1 权限方案](../../doc/access-control.md) | 权限规则、落地清单和验收场景 |
-| 后端现状 | [仓库 README](../../README.md)、[现有接口](02-api-contract.md#2-现有后端开发接口hybrid-模式) | 已实现的入库开发接口及联调模式 |
+| 后端现状 | [后端 README](../../back/README.md)、[现有接口](02-api-contract.md#2-现有后端开发接口hybrid-模式) | 已实现的入库开发接口及联调模式 |
 
 > 前端只做“展示 + 操作入口 + 交互校验”，**授权、版本可见性、去重、外发控制全部以后端为准**。前端隐藏按钮只是体验优化，不是安全边界。
 
