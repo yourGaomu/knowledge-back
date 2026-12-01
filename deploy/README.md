@@ -4,7 +4,7 @@
 
 ## 镜像工作流
 
-`.github/workflows/publish-backend-images.yml` 在对 `main` 推送 `back/**` 变更后运行 Go/Python 测试，通过后推送：
+`.github/workflows/publish-backend-images.yml` 在对后端源码、部署文件或工作流推送到 `main` 后运行 Go/Python 测试，通过后推送：
 
 - `ghcr.io/yourgaomu/knowledge-back-api:main` 和 `:latest`
 - `ghcr.io/yourgaomu/knowledge-back-parser:main` 和 `:latest`
@@ -17,12 +17,12 @@
 ## 部署顺序
 
 1. 安装 Docker Engine 和 Docker Compose Plugin，并确保服务器能拉取 GHCR 镜像。
-2. 从仓库取出 `back/deploy/`，复制 `.env.example` 为 `.env`，填写所有必填项和强随机密钥。不要提交 `.env`。
+2. 从仓库取出 `deploy/`，复制 `.env.example` 为 `.env`，填写所有必填项和强随机密钥。不要提交 `.env`。
 3. 确认后端反向代理可访问宿主机 `127.0.0.1:8091`。本 Compose 的 `edge` 不直接暴露公网。
 4. 启动后端：
 
 ```bash
-cd back/deploy
+cd deploy
 docker compose --env-file .env -f compose.backend.yaml pull
 docker compose --env-file .env -f compose.backend.yaml up -d
 docker compose --env-file .env -f compose.backend.yaml ps
