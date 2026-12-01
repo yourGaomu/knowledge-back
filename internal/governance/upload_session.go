@@ -18,7 +18,8 @@ import (
 const (
 	UploadPartBytes = 8 << 20
 	UploadParallel  = 3
-	uploadTTL       = 24 * time.Hour
+	// UploadSessionTTL 是浏览器分片上传会话的有效期，过期后由后台回收未完成对象。
+	UploadSessionTTL = 24 * time.Hour
 )
 
 var (
@@ -220,7 +221,7 @@ func (s *DocumentService) StartUpload(ctx context.Context, secret string, scope 
 	}
 	// 2. 先在 S3 获取私有上传标识，再在短事务内复核授权并登记。并发创建时回收多余会话。
 	u = UploadSession{ID: uuid.NewString(), Scope: scope, DocumentID: m.DocumentID, VersionID: uuid.NewString(),
-		Manifest: m, Fingerprint: fingerprint, Outcome: "open", ExpiresAt: now().Add(uploadTTL)}
+		Manifest: m, Fingerprint: fingerprint, Outcome: "open", ExpiresAt: now().Add(UploadSessionTTL)}
 	if u.DocumentID == "" {
 		u.DocumentID = uuid.NewString()
 	}

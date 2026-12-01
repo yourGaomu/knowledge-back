@@ -1,0 +1,12 @@
+# 忽略 npm 安装的依赖和 Vite 本机构建产物。
+node_modules/
+dist/
+# 忽略前端本机环境和模式覆盖文件，避免联调令牌进入 Git。
+.env.local
+.env.*.local
+# 忽略覆盖率结果、Playwright 报告和失败时保留的运行产物。
+coverage/
+playwright-report/
+test-results/
+# 忽略 TypeScript 增量构建缓存。
+*.tsbuildinfo

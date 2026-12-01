@@ -29,6 +29,7 @@ type handler struct {
 	documents   *governance.DocumentService
 	search      *governance.SearchService
 	parser      *ingest.ParserController
+	runtime     RuntimeConfig
 	searchSlots chan struct{}
 	uploadSlots chan struct{}
 	logger      *slog.Logger
@@ -39,8 +40,19 @@ type handler struct {
 }
 
 // Register 把治理接口注册到 router 的 /api/v1，使用 s 处理用例并用 logger 记录脱敏错误。
-// docs、search 为空时对应能力关闭；origin 无效时不注册并返回错误。
+// docs、search 为空时对应能力关闭；origin 无效时不注册并返回错误；运行配置使用安全默认值。
 func Register(router *gin.Engine, s *governance.Service, origin string, logger *slog.Logger, docs *governance.DocumentService, search *governance.SearchService, parserControllers ...*ingest.ParserController) error {
+	return register(router, s, origin, logger, docs, search, RuntimeConfig{}, parserControllers...)
+}
+
+// RegisterWithRuntimeConfig 注册治理接口并注入平台管理员可查看的脱敏运行配置。
+// runtime 不得包含密码、Token、API Key 或完整内部连接串；普通用户不能访问该配置接口。
+func RegisterWithRuntimeConfig(router *gin.Engine, s *governance.Service, origin string, logger *slog.Logger, docs *governance.DocumentService, search *governance.SearchService, runtime RuntimeConfig, parserControllers ...*ingest.ParserController) error {
+	return register(router, s, origin, logger, docs, search, runtime, parserControllers...)
+}
+
+// register 完成参数校验、Handler 组装和治理路由注册。
+func register(router *gin.Engine, s *governance.Service, origin string, logger *slog.Logger, docs *governance.DocumentService, search *governance.SearchService, runtime RuntimeConfig, parserControllers ...*ingest.ParserController) error {
 	u, err := url.Parse(origin)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != origin {
 		return errors.New("管理端 Origin 格式无效")
@@ -49,7 +61,7 @@ func Register(router *gin.Engine, s *governance.Service, origin string, logger *
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || ip.IsLoopback())) {
 		return errors.New("非回环管理端 Origin 必须使用 HTTPS")
 	}
-	h := &handler{service: s, logger: logger, origin: origin, secure: u.Scheme == "https", limit: rate.NewLimiter(1, 12), slots: make(chan struct{}, 4)}
+	h := &handler{service: s, logger: logger, origin: origin, secure: u.Scheme == "https", runtime: runtimeConfigDefaults(runtime, docs, search, parserControllers), limit: rate.NewLimiter(1, 12), slots: make(chan struct{}, 4)}
 	h.documents, h.uploadSlots = docs, make(chan struct{}, 4)
 	h.search, h.searchSlots = search, make(chan struct{}, 8)
 	if len(parserControllers) > 0 {
@@ -80,6 +92,7 @@ func Register(router *gin.Engine, s *governance.Service, origin string, logger *
 	if h.parser != nil {
 		h.registerParser(api)
 	}
+	httpserver.Read(api, "/admin/runtime-config", h.runtimeConfigView)
 	httpserver.Read(api, "/system/capabilities", h.capabilities)
 	// 2. 未实现的治理接口仍返回现有错误结构，且写请求仍经过相同的安全校验。
 	router.NoRoute(func(c *gin.Context) {

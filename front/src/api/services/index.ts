@@ -1,0 +1,16 @@
+export { authApi } from './auth';
+export { systemApi } from './system';
+export { spacesApi } from './spaces';
+export { kbApi } from './kb';
+export { metadataApi } from './metadata';
+export { documentsApi } from './documents';
+export { versionsApi } from './versions';
+export { chunksApi } from './chunks';
+export { batchesApi } from './batches';
+export { searchApi } from './search';
+export { graphApi } from './graph';
+export { membersApi } from './members';
+export { mcpApi } from './mcp';
+export { modelsApi } from './models';
+export { auditApi } from './audit';
+export { adminApi } from './admin';

@@ -221,7 +221,61 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	reports = append(reports, chunkers.Reports)
 	worker := ingest.Worker{Repo: repository, Objects: objects, Parser: grpcParser, Chunker: chunker, Logger: workerLogger}
 	documentWorker := governance.DocumentWorker{Service: documents, Parser: grpcParser, Resolver: parserRouter, Chunker: chunker, Logger: factory.Logger("documents.worker")}
-	if err := httpapi.Register(routes, governanceService, getEnv("KNOWLEDGE_CONSOLE_ORIGIN", "http://127.0.0.1:5173"), factory.Logger("governance"), documents, search, parserController); err != nil {
+	queueNames := []string{"knowledge-ingest", governance.DocumentQueue}
+	if publisher != nil {
+		queueNames = append(queueNames, governance.PublicationQueue, governance.WithdrawalCleanupTask, governance.ChunkProjectionTask)
+	}
+	runtimeConfig := httpapi.RuntimeConfig{
+		Upload: httpapi.RuntimeUploadConfig{
+			MaxFileBytes:         documents.FileLimit(),
+			LegacyMaxFileBytes:   ingest.LegacyMaxFileBytes,
+			Resumable:            documents.Multipart != nil,
+			PartBytes:            governance.UploadPartBytes,
+			ParallelParts:        governance.UploadParallel,
+			SessionTTLHours:      int(governance.UploadSessionTTL.Hours()),
+			MaxFilesPerBatch:     governance.BatchLimit,
+			MaxConcurrentUploads: 2,
+		},
+		URLImport: httpapi.RuntimeURLImportConfig{
+			Enabled:             documents.URLFetcher != nil,
+			MaxFileBytes:        documents.FileLimit(),
+			MaxHTMLBytes:        documents.URLHTMLBytes,
+			MaxURLLength:        governance.MaxImportURLLength,
+			FetchTimeoutSeconds: urlimport.FetchTimeoutSeconds,
+			MaxRedirects:        urlimport.MaxRedirects,
+			AllowedPorts:        []int{80, 443},
+			SSRFProtection:      documents.URLFetcher != nil,
+		},
+		Parser: httpapi.RuntimeParserConfig{
+			GRPCEnabled:           true,
+			OpenSandboxConfigured: sandboxConfigured,
+		},
+		Search: httpapi.RuntimeSearchConfig{
+			BM25Enabled:   sink != nil,
+			BM25Index:     os.Getenv("KNOWLEDGE_OPENSEARCH_BM25_INDEX"),
+			VectorEnabled: false,
+			GraphEnabled:  false,
+		},
+		ObjectStorage: httpapi.RuntimeObjectStorageConfig{
+			Configured: true,
+			TLS:        s3TLS,
+			Bucket:     objects.Bucket,
+			Region:     os.Getenv("KNOWLEDGE_S3_REGION"),
+		},
+		Queue: httpapi.RuntimeQueueConfig{
+			Concurrency: 2,
+			Names:       queueNames,
+		},
+	}
+	if sandboxConfigured {
+		runtimeConfig.Parser.OpenSandboxProtocol = sandboxConfig.Protocol
+		runtimeConfig.Parser.OpenSandboxImage = sandboxConfig.Image
+		runtimeConfig.Parser.OpenSandboxTask = sandboxConfig.Task
+		runtimeConfig.Parser.OpenSandboxTimeoutSeconds = int(sandboxConfig.Timeout.Seconds())
+		runtimeConfig.Parser.OpenSandboxMemoryMB = sandboxConfig.MemoryMB
+		runtimeConfig.Parser.OpenSandboxCPUCount = sandboxConfig.CPUCount
+	}
+	if err := httpapi.RegisterWithRuntimeConfig(routes, governanceService, getEnv("KNOWLEDGE_CONSOLE_ORIGIN", "http://127.0.0.1:5173"), factory.Logger("governance"), documents, search, runtimeConfig, parserController); err != nil {
 		return err
 	}
 	// 4. 发布默认关闭；仅运维明确指定且验证通过的物理索引才启用。

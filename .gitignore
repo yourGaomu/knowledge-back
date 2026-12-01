@@ -1,19 +1,24 @@
-# 只提交无凭证模板，不提交本机环境文件或密钥。
+# 忽略各层实际环境变量和本机覆盖文件，防止数据库密码、令牌和对象存储凭证进入版本库。
 .env
 .env.*
+# 无密钥的环境模板和已纳入项目的前端联调预设可以提交。
 !.env.example
+!/front/.env.hybrid
 
-# 忽略后端 Python 虚拟环境和测试缓存；依赖版本由 requirements.txt 声明。
+# 忽略 IDE 的机器专属配置和本地冒烟资源。
+.idea/
+/.local/
+# WeKnora 是本机单独检出的上游研究源码，不作为本项目源码导入。
+/baseline/WeKnora/
+
+# 通用缓存与运行日志可能产生于不同工作目录，统一防止入库。
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-
-# 忽略 Go 本机编译的可执行程序和测试程序。
-*.exe
-*.test
-
-# 忽略运行日志和 IDE 的本地配置。
 log/
 *.log
-.idea/
+
+# Go 本机编译的可执行程序和测试程序。
+*.exe
+*.test

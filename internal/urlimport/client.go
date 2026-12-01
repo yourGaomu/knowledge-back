@@ -20,8 +20,12 @@ import (
 )
 
 const (
-	fetchTimeout = 40 * time.Second
-	maxRedirects = 3
+	// FetchTimeoutSeconds 是单个公开 URL 抓取请求的总超时秒数。
+	FetchTimeoutSeconds = 40
+	// MaxRedirects 是公开 URL 导入允许的逐跳重定向次数。
+	MaxRedirects = 3
+	fetchTimeout = FetchTimeoutSeconds * time.Second
+	maxRedirects = MaxRedirects
 	maxHTMLBytes = 4 << 20
 )
 

@@ -77,6 +77,8 @@ func TestPostgresGinRoutesAndIngestTransaction(t *testing.T) {
 	ingest.API{Repo: repo, SpaceID: space, KnowledgeBaseID: kb, Token: token, Logger: logger}.Register(r)
 	platform := loginAs(t, r, "platform@example.test")
 	expect(t, call(r, http.MethodGet, "/healthz", "", nil, ""), 200, `"ok"`)
+	expect(t, call(r, http.MethodGet, "/api/v1/admin/runtime-config", "", nil, ""), 401, "unauthenticated")
+	expect(t, call(r, http.MethodGet, "/api/v1/admin/runtime-config", "", &platform, ""), 200, `"upload"`)
 	expect(t, call(r, http.MethodGet, "/api/v1/nonexistent", "", &platform, ""), 404, "not_found")
 	expect(t, call(r, http.MethodPost, "/api/v1/nonexistent", "", &platform, ""), 403, "forbidden")
 	path := "/v1/versions/" + v.ID

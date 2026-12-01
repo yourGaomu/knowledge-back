@@ -1,0 +1,18 @@
+# 排除 Git 元数据、本机 IDE 设置及所有环境文件；构建模式由 Dockerfile 明确指定。
+**/.git
+**/.idea
+**/.env
+**/.env.*
+
+# 容器使用锁文件安装依赖并独立构建，不复制宿主机依赖、产物或测试报告。
+node_modules
+dist
+coverage
+playwright-report
+test-results
+**/*.tsbuildinfo
+
+# 排除运行日志和不参与镜像构建的前端方案文档。
+**/log
+**/*.log
+docs

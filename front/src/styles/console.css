@@ -1,0 +1,538 @@
+/* ==========================================================================
+   MyAI Knowledge — Unified Retro-OS + Swiss Brutalist Console Theme
+   Matches Official Website & Split Login Aesthetics
+   ========================================================================== */
+
+.mk-sider-dark {
+  position: sticky !important;
+  top: 0;
+  height: 100vh;
+  overflow: hidden;
+  background: #1e1e1e !important;
+  border-right: 1px solid #1e1e1e !important;
+  transition:
+    width 220ms var(--mk-ease),
+    min-width 220ms var(--mk-ease),
+    max-width 220ms var(--mk-ease) !important;
+}
+
+.mk-sider-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.mk-sider-brand {
+  height: 56px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid rgba(254, 254, 254, 0.14);
+  flex-shrink: 0;
+}
+
+.mk-sider-brand.is-collapsed {
+  justify-content: center;
+  padding: 0;
+}
+
+.mk-sider-dark .ant-menu-dark {
+  background: transparent !important;
+  padding: 8px 8px 12px !important;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-group-title {
+  font-family: var(--mk-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(254, 254, 254, 0.44);
+  padding: 10px 10px 4px;
+  line-height: 1.4;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-group + .ant-menu-item-group {
+  border-top: 1px solid rgba(254, 254, 254, 0.12);
+  margin-top: 6px;
+  padding-top: 2px;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item {
+  position: relative;
+  height: 36px;
+  line-height: 36px;
+  margin-inline: 0 !important;
+  margin-block: 3px !important;
+  border-radius: 0 !important;
+  color: rgba(254, 254, 254, 0.78) !important;
+  border: 1px solid transparent;
+  transition:
+    background-color 180ms var(--mk-ease),
+    color 180ms var(--mk-ease),
+    border-color 180ms var(--mk-ease),
+    transform 180ms var(--mk-ease) !important;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item:hover {
+  background: rgba(243, 134, 161, 0.18) !important;
+  border-color: rgba(243, 134, 161, 0.45);
+  color: #f386a1 !important;
+  transform: translateX(3px);
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-selected {
+  background: #f386a1 !important;
+  color: #1e1e1e !important;
+  font-weight: 600;
+  border-color: #f386a1;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-selected::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: #d45bb6;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-divider {
+  border-color: rgba(254, 254, 254, 0.16) !important;
+  margin-block: 10px !important;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-danger {
+  color: #ff8585 !important;
+}
+
+.mk-sider-dark .ant-menu-dark .ant-menu-item-danger:hover {
+  background: rgba(239, 68, 68, 0.2) !important;
+  border-color: rgba(239, 68, 68, 0.55) !important;
+  color: #fecaca !important;
+}
+
+.mk-sider-footer {
+  padding: 12px;
+  border-top: 1px solid rgba(254, 254, 254, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mk-sider-status-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border: 1px solid rgba(254, 254, 254, 0.22);
+  background: rgba(255, 255, 255, 0.04);
+  font-family: var(--mk-font-mono);
+  font-size: 11.5px;
+  color: rgba(254, 254, 254, 0.88);
+}
+
+.mk-sider-collapse-btn {
+  color: rgba(254, 254, 254, 0.8) !important;
+  border: 1px solid rgba(254, 254, 254, 0.18) !important;
+}
+
+.mk-sider-collapse-btn:hover {
+  color: #1e1e1e !important;
+  background: #f386a1 !important;
+  border-color: #f386a1 !important;
+}
+
+/* Crisp Architectural Topbar & Workspace Stage */
+.mk-console-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  height: 56px !important;
+  line-height: 56px !important;
+  padding: 0 22px !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: #fefefe !important;
+  border-bottom: 1px solid #1e1e1e;
+}
+
+.mk-console-stage {
+  position: relative;
+  min-height: calc(100vh - 56px);
+  padding: 24px 28px 38px;
+  overflow-x: clip;
+  background-color: #fefefe;
+  background-image: radial-gradient(rgba(30, 30, 30, 0.09) 1px, transparent 1px);
+  background-size: 20px 20px;
+  background-position: 0 0;
+}
+
+.mk-user-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px 3px 4px;
+  border: 1px solid #1e1e1e;
+  background: #fefefe;
+  cursor: pointer;
+  transition:
+    background-color 180ms var(--mk-ease),
+    color 180ms var(--mk-ease),
+    box-shadow 180ms var(--mk-ease);
+}
+
+.mk-user-pill.is-static {
+  cursor: default;
+}
+
+.mk-user-pill:not(.is-static):hover {
+  background: #d45bb6;
+  color: #ffffff;
+  box-shadow: 3px 3px 0 #1e1e1e;
+}
+
+.mk-user-pill:not(.is-static):hover .ant-typography {
+  color: #ffffff !important;
+}
+
+/* Signature Pink Workspace Hero Banner */
+.mk-hero-workspace {
+  position: relative;
+  overflow: hidden;
+  padding: 26px 28px;
+  color: #1e1e1e;
+  background-color: #f386a1;
+  background-image: radial-gradient(rgba(30, 30, 30, 0.22) 1px, transparent 1px);
+  background-size: 4px 4px;
+  border: 1px solid #1e1e1e;
+  box-shadow: var(--mk-shadow-hard);
+}
+
+.mk-hero-glass-btn {
+  background: #fefefe !important;
+  border-color: #1e1e1e !important;
+  color: #1e1e1e !important;
+  font-weight: 500;
+}
+
+.mk-hero-glass-btn:hover {
+  background: var(--mk-magenta) !important;
+  color: #ffffff !important;
+  box-shadow: 3px 3px 0 #1e1e1e !important;
+}
+
+/* Status Pulse Indicator */
+.mk-status-pulse {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+}
+
+.mk-status-pulse.is-green {
+  background: #03aa5c;
+  animation: mk-pulse-dot 2s ease-in-out infinite;
+}
+
+.mk-status-pulse.is-amber {
+  background: #f59e0b;
+  animation: mk-pulse-dot 2s ease-in-out infinite;
+}
+
+.mk-status-pulse.is-red {
+  background: #ef4444;
+  animation: mk-pulse-dot 1.5s ease-in-out infinite;
+}
+
+.mk-status-pulse.is-blue {
+  background: #f386a1;
+  animation: mk-pulse-dot 2s ease-in-out infinite;
+}
+
+/* Staggered Grid Entrance */
+.mk-stagger > * {
+  opacity: 0;
+  animation: mk-page-enter 320ms var(--mk-ease) forwards;
+}
+
+.mk-stagger > *:nth-child(1) {
+  animation-delay: 20ms;
+}
+.mk-stagger > *:nth-child(2) {
+  animation-delay: 70ms;
+}
+.mk-stagger > *:nth-child(3) {
+  animation-delay: 120ms;
+}
+.mk-stagger > *:nth-child(4) {
+  animation-delay: 170ms;
+}
+.mk-stagger > *:nth-child(5) {
+  animation-delay: 220ms;
+}
+.mk-stagger > *:nth-child(6) {
+  animation-delay: 270ms;
+}
+
+/* Sharp Tactile Metric KPI Cards */
+.mk-metric-card {
+  position: relative;
+  height: 100%;
+  padding: 18px 20px;
+  background: #ffffff;
+  border: 1px solid #1e1e1e;
+  box-shadow: var(--mk-shadow-hard-sm);
+  transition:
+    transform 180ms var(--mk-ease),
+    box-shadow 180ms var(--mk-ease),
+    background-color 180ms var(--mk-ease);
+}
+
+.mk-metric-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+}
+
+.mk-metric-card.accent-blue::before {
+  background: #1e1e1e;
+}
+.mk-metric-card.accent-cyan::before {
+  background: #09aea1;
+}
+.mk-metric-card.accent-purple::before {
+  background: #d45bb6;
+}
+.mk-metric-card.accent-green::before {
+  background: #03aa5c;
+}
+.mk-metric-card.accent-amber::before {
+  background: #f386a1;
+}
+.mk-metric-card.accent-red::before {
+  background: #ef4444;
+}
+
+.mk-metric-card:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 5px 5px 0 #1e1e1e;
+}
+
+.mk-metric-icon {
+  width: 34px;
+  height: 34px;
+  border: 1px solid #1e1e1e;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+}
+
+.mk-metric-icon.accent-blue {
+  background: #1e1e1e;
+  color: #fefefe;
+}
+.mk-metric-icon.accent-cyan {
+  background: #09aea1;
+  color: #ffffff;
+}
+.mk-metric-icon.accent-purple {
+  background: #d45bb6;
+  color: #ffffff;
+}
+.mk-metric-icon.accent-green {
+  background: #03aa5c;
+  color: #ffffff;
+}
+.mk-metric-icon.accent-amber {
+  background: #f386a1;
+  color: #1e1e1e;
+}
+.mk-metric-icon.accent-red {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.mk-metric-arrow {
+  transition: transform 180ms var(--mk-ease);
+}
+
+.mk-metric-card:hover .mk-metric-arrow {
+  transform: translateX(3px);
+}
+
+/* Tactile Knowledge Base Cards */
+.mk-kb-card {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 20px;
+  background: #ffffff;
+  border: 1px solid #1e1e1e;
+  box-shadow: var(--mk-shadow-hard-sm);
+  transition:
+    transform 180ms var(--mk-ease),
+    box-shadow 180ms var(--mk-ease);
+}
+
+.mk-kb-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: #f386a1;
+  transition: background-color 180ms ease;
+}
+
+.mk-kb-card:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 5px 5px 0 #1e1e1e;
+}
+
+.mk-kb-card:hover::before {
+  background: #d45bb6;
+}
+
+/* Search Hit & Health Cards */
+.mk-hit-card {
+  border: 1px solid #1e1e1e !important;
+  transition:
+    transform 180ms var(--mk-ease),
+    box-shadow 180ms var(--mk-ease) !important;
+}
+
+.mk-hit-card:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 4px 4px 0 #1e1e1e !important;
+}
+
+.mk-search-mark {
+  background: #fde047;
+  color: #1e1e1e;
+  padding: 0 3px;
+  border-bottom: 2px solid #1e1e1e;
+  font-weight: 600;
+}
+
+.mk-health-card {
+  border: 1px solid #1e1e1e !important;
+  transition:
+    transform 180ms var(--mk-ease),
+    box-shadow 180ms var(--mk-ease) !important;
+}
+
+.mk-health-card:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 4px 4px 0 #1e1e1e;
+}
+
+.mk-kb-header-card {
+  border: 1px solid #1e1e1e !important;
+  box-shadow: var(--mk-shadow-hard-sm);
+  position: relative;
+  overflow: hidden;
+}
+
+.mk-kb-header-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 4px;
+  background: #f386a1;
+}
+
+.mk-list-row {
+  padding-inline: 10px !important;
+  border-left: 2px solid transparent;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    transform 160ms var(--mk-ease);
+}
+
+.mk-list-row:hover {
+  background: rgba(243, 134, 161, 0.14);
+  border-left-color: #1e1e1e;
+  transform: translateX(3px);
+}
+
+/* Global Ant Design Swiss-Brutalist Overrides across all 28 pages */
+.ant-card {
+  border-color: rgba(30, 30, 30, 0.24);
+}
+
+.ant-btn-primary:not(:disabled):hover {
+  background: #d45bb6 !important;
+  border-color: #1e1e1e !important;
+  color: #ffffff !important;
+}
+
+.ant-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-row:hover > td {
+  background: rgba(243, 134, 161, 0.14) !important;
+}
+
+.ant-tabs-ink-bar {
+  background: #d45bb6 !important;
+  height: 3px !important;
+}
+
+.ant-modal .ant-modal-content,
+.ant-drawer .ant-drawer-content {
+  border: 1px solid #1e1e1e;
+  box-shadow: 6px 6px 0 rgba(30, 30, 30, 0.22);
+}
+
+.mk-polling-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  font-family: var(--mk-font-mono);
+  font-size: 11.5px;
+  color: #fefefe;
+  background: #1e1e1e;
+}
+
+@media (max-width: 768px) {
+  .mk-console-stage {
+    padding: 16px;
+  }
+
+  .mk-hero-workspace {
+    padding: 20px 18px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mk-stagger > *,
+  .mk-status-pulse {
+    animation: none !important;
+    opacity: 1 !important;
+  }
+
+  .mk-metric-card:hover,
+  .mk-kb-card:hover,
+  .mk-hit-card:hover,
+  .mk-health-card:hover,
+  .mk-list-row:hover,
+  .mk-sider-dark .ant-menu-dark .ant-menu-item:hover {
+    transform: none !important;
+  }
+}

@@ -1,0 +1,157 @@
+.mk-auth-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: minmax(420px, 47%) 1fr;
+  background: var(--mk-white);
+}
+
+.mk-auth-showcase {
+  position: relative;
+  overflow: hidden;
+  padding: 40px 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 28px;
+  color: #1e1e1e;
+  background-color: #f386a1;
+  background-image: radial-gradient(rgba(30, 30, 30, 0.22) 1px, transparent 1px);
+  background-size: 4px 4px;
+  border-right: 1px solid #1e1e1e;
+}
+
+.mk-auth-showcase-inner {
+  position: relative;
+  z-index: 2;
+}
+
+.mk-auth-checks {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mk-auth-check-row {
+  border-left: 1px solid rgba(30, 30, 30, 0.6);
+  padding: 2px 0 2px 12px;
+  font-size: 14.5px;
+  color: #1e1e1e;
+}
+
+.mk-auth-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.mk-auth-kpi-cell {
+  padding: 10px 10px;
+  border: 1px solid #1e1e1e;
+  background: #f5f5f5;
+}
+
+.mk-auth-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  padding: 24px 32px;
+  background: #fefefe;
+}
+
+.mk-auth-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mk-auth-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  color: #1e1e1e;
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  background: #fefefe;
+  border: 1px solid #1e1e1e;
+  transition:
+    background-color 0.2s var(--mk-ease),
+    color 0.2s var(--mk-ease),
+    box-shadow 0.2s var(--mk-ease);
+}
+
+.mk-auth-back-link:hover {
+  background: var(--mk-magenta);
+  color: #ffffff;
+  box-shadow: 3px 3px 0 #1e1e1e;
+}
+
+.mk-auth-main {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 0;
+}
+
+.mk-auth-form-wrap {
+  width: 100%;
+  max-width: 440px;
+}
+
+.mk-auth-form-wrap .ant-card {
+  border: 1px solid #1e1e1e !important;
+  box-shadow: 4px 4px 0 #1e1e1e !important;
+}
+
+.mk-mock-role-chip {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid #1e1e1e;
+  background: #fefefe;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  transition:
+    background-color 0.16s var(--mk-ease),
+    color 0.16s var(--mk-ease),
+    transform 0.16s var(--mk-ease),
+    box-shadow 0.16s var(--mk-ease);
+}
+
+.mk-mock-role-chip:hover {
+  background: #f386a1;
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 #1e1e1e;
+}
+
+.mk-auth-mobile-brand {
+  display: none;
+  margin-bottom: 18px;
+  text-align: center;
+}
+
+@media (max-width: 960px) {
+  .mk-auth-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .mk-auth-showcase {
+    display: none;
+  }
+
+  .mk-auth-mobile-brand {
+    display: block;
+  }
+
+  .mk-auth-panel {
+    padding: 20px;
+  }
+}
