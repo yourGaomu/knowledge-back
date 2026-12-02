@@ -1,46 +1,50 @@
-# MyAI Knowledge
+# MyAI Knowledge 后端
 
-MyAI Knowledge 采用前后端分目录管理：
+这是 MyAI Knowledge 的独立后端仓库。Go 服务负责 REST、授权、业务状态、任务编排和索引发布；Python 解析器通过内部 gRPC 执行文档解析、OCR 等计算。前端位于独立的 `knowledge-front` 仓库，本仓库不包含前端源码或前端构建入口。
+
+## 目录结构
 
 ```text
-myai-knowledge/
-├── back/       # Go/Python 后端、部署文件和后端测试
-├── front/      # React 管理端
-├── doc/        # 产品方案、架构决策和联调记录
-├── baseline/   # 上游项目研究源码（不参与本项目构建）
-└── .github/    # 仓库级 GitHub Actions 工作流
+knowledge-back/
+├── cmd/                 # Go 服务和评测命令
+├── internal/            # 业务、存储、检索和服务适配器
+├── parser/              # gRPC/Protobuf 源码及 Go 绑定
+├── parser_worker/       # Python 文档解析服务
+├── deploy/              # 镜像部署、Nginx 与 OpenSandbox 配置
+├── docs/                # 产品基线、架构决策和后端实现记录
+├── .github/workflows/   # 后端测试与 GHCR 镜像发布
+├── Dockerfile
+└── compose*.yaml
 ```
 
-## 后端
+## 本地开发与验证
 
-后端工程位于 [`back/`](back/)，包含 Go API、Python 文档解析器、Docker 构建文件、Compose 部署文件和后端测试。
+环境变量模板见 [`.env.example`](.env.example)。使用 Go 1.26 和 Python 3.12；在 Python 虚拟环境中安装 `parser_worker/requirements.txt` 后，从仓库根目录运行：
 
-```powershell
-cd back
+```sh
 go test ./...
 go vet ./...
 python -m unittest discover -s parser_worker -v
 ```
 
-生产部署说明见 [`back/deploy/README.md`](back/deploy/README.md)。后端镜像由仓库级 GitHub Actions 构建并发布到 GHCR。
+本地 Compose 启动方式：先复制模板并填写数据库密码、解析令牌等必填项，然后从仓库根目录运行：
 
-## 前端
-
-管理端位于 [`front/`](front/)，使用独立的 Node.js 工程、环境变量和部署配置。
-
-```powershell
-cd front
-npm install
-npm run lint
-npm run typecheck
-npm run test
-npm run build
+```sh
+cp -n .env.example .env
+docker compose --env-file .env config --quiet
+docker compose --env-file .env up -d --build
+docker compose ps
 ```
 
-## 方案与研究资料
+`cp -n` 只在 `.env` 不存在时复制模板，避免覆盖本机密钥。PowerShell 下可用 `if (-not (Test-Path .env)) { Copy-Item .env.example .env }` 完成首次复制。
 
-- [V1 决策记录](doc/v1-baseline.md)
-- [实施决策](doc/implementation-decisions.md)
-- [用户、空间与权限方案](doc/access-control.md)
-- [WeKnora 调研及 RAG 项目方案](doc/WEKNORA_DEEP_STUDY_AND_RAG_PROJECT_PLAN.md)
-- [前端接力实施记录](front/docs/04-tasks.md)
+默认 API 网关只绑定宿主机 `127.0.0.1:8181`。生产环境从 GHCR 拉取后端镜像、Nginx 接入及 OpenSandbox 部署说明见 [`deploy/README.md`](deploy/README.md)。后端镜像由 [GitHub Actions](.github/workflows/publish-backend-images.yml) 测试并发布。
+
+## 项目方案
+
+- [V1 决策记录](docs/v1-baseline.md)
+- [实施决策](docs/implementation-decisions.md)
+- [用户、空间与权限方案](docs/access-control.md)
+- [WeKnora 调研及 RAG 项目方案](docs/WEKNORA_DEEP_STUDY_AND_RAG_PROJECT_PLAN.md)
+- [切片源码调研与落地记录](docs/weknora-chunking-source-study.md)
+- [BM25 评测说明](docs/bm25-evaluation.md)
