@@ -1,0 +1,41 @@
+# OpenSandbox 与后端独立部署；需先启动 compose.backend.yaml 创建 sandbox-control 网络。
+name: myai-knowledge-opensandbox
+
+services:
+  opensandbox-server:
+    # 固定已验收版本及官方发布清单中的镜像摘要，避免 tag 被替换后运行契约漂移。
+    image: docker.io/opensandbox/server:release-1.1.0@sha256:68ca0212a2749b2c73096ce2ec0264455c64442c45f81007db442f52bf84c9d1
+    restart: unless-stopped
+    init: true
+    extra_hosts:
+      # 让容器内 OpenSandbox 解析 Docker 宿主机地址。
+      - "host.docker.internal:host-gateway"
+    ports:
+      # 只在宿主机回环暴露管理 API；MyAI 后端经内部 Docker 网络调用。
+      - "127.0.0.1:${OPENSANDBOX_HOST_PORT:-8090}:8090"
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+      # API Key 与 MyAI 后端 KNOWLEDGE_OPENSANDBOX_API_KEY 必须一致。
+      OPENSANDBOX_SERVER_API_KEY: ${KNOWLEDGE_OPENSANDBOX_API_KEY:?请设置 OpenSandbox API Key}
+    volumes:
+      # OpenSandbox 需要 Docker Socket 创建、管理和销毁一次性解析沙盒。
+      # Docker Socket 等同高权限宿主机控制面，必须限制服务网络和 API Key。
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 持久化 OpenSandbox SQLite 管理数据；相对路径位于本 Compose YAML 同级目录。
+      - ./opensandbox-data:/data
+      # 挂载 OpenSandbox TOML 配置；文件位于本 Compose 同级目录。
+      - ./opensandbox.toml:/etc/opensandbox/config.toml:ro
+    networks:
+      - sandbox-control
+    healthcheck:
+      test:
+        [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+networks:
+  sandbox-control:
+    external: true
+    name: myai-knowledge-sandbox-control

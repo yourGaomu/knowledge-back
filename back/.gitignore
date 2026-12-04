@@ -1,0 +1,18 @@
+# 后端本地密钥与环境覆盖文件不得提交；仅提交不含密钥的环境模板。
+.env
+.env.*
+!.env.example
+
+# 后端本机 IDE、Python 环境及测试缓存不得提交。
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 运行日志、OpenSandbox 状态与本机编译产物不得提交。
+log/
+*.log
+/deploy/opensandbox-data/
+*.exe
+*.test

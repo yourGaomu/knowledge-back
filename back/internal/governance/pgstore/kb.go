@@ -1,0 +1,169 @@
+package pgstore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"gorm.io/gorm"
+	"myai-knowledge/internal/governance"
+)
+
+// ReadKB 将会话、成员、库与授权读取放入同一个 PostgreSQL 快照。
+func (s Store) ReadKB(ctx context.Context, fn func(governance.KBReader) error) error {
+	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return fn(txStore{tx}) }, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+}
+
+const kbColumns = `k.id,k.space_id,k.name,k.description,k.tags,k.status,k.visibility,k.bm25,k.vector,k.graph,k.created_by,u.display_name,k.created_at,k.updated_at,k.published_seq,COALESCE(k.publication_target,'') AS publication_target,COALESCE(k.vector_profile_hash,'') AS vector_profile_hash,COALESCE(k.vector_publication_target,'') AS vector_publication_target`
+
+// KB 按空间和 ID 读取未删除的知识库。
+func (t txStore) KB(ctx context.Context, space, id string) (governance.KnowledgeBase, error) {
+	row := t.db.WithContext(ctx).Raw(`SELECT `+kbColumns+` FROM knowledge_bases k JOIN knowledge_accounts u ON u.id=k.created_by
+	    WHERE k.space_id=? AND k.id=? AND k.status<>'deleting'`, space, id).Row()
+	kb, _, err := scanKB(row, false)
+	return kb, notFound(err)
+}
+
+// KBs 按入参筛选当前成员可见的库，返回有序结果及下一页探测项。
+func (t txStore) KBs(ctx context.Context, space, user, role string, f governance.KBFilter) ([]governance.KnowledgeBase, error) {
+	// 1. 使用白名单选择排序表达式，管理视图不使用正文侧统计。
+	key, order, op := "k.updated_at", "DESC", "<"
+	if strings.HasPrefix(f.Sort, "name") {
+		key = "lower(k.name)"
+	}
+	if strings.HasPrefix(f.Sort, "documents") {
+		key = "(SELECT count(*) FROM knowledge_documents d WHERE d.space_id=k.space_id AND d.kb_id=k.id)"
+	}
+	if f.Sort == "name" || strings.HasSuffix(f.Sort, ":asc") {
+		order, op = "ASC", ">"
+	}
+	// 2. 游标只从当前授权且匹配过滤条件的结果中定位，不使用其他空间或不可读库的排序值。
+	rows, err := t.db.WithContext(ctx).Raw(`WITH eligible AS (
+	    SELECT `+kbColumns+`,COALESCE(g.content_access,false),COALESCE(g.download_original,false),`+key+` AS sort_key
+	    FROM knowledge_bases k JOIN knowledge_accounts u ON u.id=k.created_by
+	    LEFT JOIN knowledge_base_grants g ON (g.space_id,g.kb_id,g.user_id)=(k.space_id,k.id,?::uuid)
+	    WHERE k.space_id=? AND k.status<>'deleting' AND (?='' OR k.status=?)
+	      AND (? OR k.visibility='space_members' OR g.content_access)
+	      AND (strpos(lower(k.name),lower(?))>0 OR strpos(lower(k.description),lower(?))>0 OR strpos(k.id::text,lower(?))>0)
+	) SELECT * FROM eligible e
+	    WHERE NULLIF(?,'') IS NULL OR (e.sort_key,e.id) `+op+` (SELECT c.sort_key,c.id FROM eligible c WHERE c.id=NULLIF(?,'')::uuid)
+	    ORDER BY e.sort_key `+order+`,e.id `+order+` LIMIT ?`, user, space, f.Status, f.Status, f.Management, f.Query, f.Query, f.Query, f.After, f.After, f.Limit+1).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]governance.KnowledgeBase, 0, f.Limit+1)
+	for rows.Next() {
+		kb, grant, err := scanKB(rows, true)
+		if err != nil {
+			return nil, err
+		}
+		kb.Access = governance.EffectiveKBAccess(role, kb.Visibility, grant)
+		items = append(items, kb)
+	}
+	return items, rows.Err()
+}
+
+// CountReadableKBs 以空库内容授权规则统计空间总览可见的知识库。
+func (t txStore) CountReadableKBs(ctx context.Context, space, user string) (int, error) {
+	var count int
+	err := t.db.WithContext(ctx).Raw(`SELECT count(*) FROM knowledge_bases k
+	    LEFT JOIN knowledge_base_grants g ON (g.space_id,g.kb_id,g.user_id)=(k.space_id,k.id,?::uuid)
+	    WHERE k.space_id=? AND k.status<>'deleting' AND (k.visibility='space_members' OR g.content_access)`, user, space).Row().Scan(&count)
+	return count, err
+}
+
+func scanKB(row scanner, withGrant bool) (governance.KnowledgeBase, governance.KBGrant, error) {
+	var kb governance.KnowledgeBase
+	var grant governance.KBGrant
+	var tags []byte
+	var key any
+	cols := []any{&kb.ID, &kb.SpaceID, &kb.Name, &kb.Description, &tags, &kb.Status, &kb.Visibility, &kb.Channels.BM25, &kb.Channels.Vector, &kb.Channels.Graph, &kb.Creator.ID, &kb.Creator.DisplayName, &kb.CreatedAt, &kb.UpdatedAt, &kb.PublishedSeq, &kb.PublicationTarget, &kb.VectorProfileHash, &kb.VectorTarget}
+	if withGrant {
+		cols = append(cols, &grant.ContentAccess, &grant.DownloadOriginal, &key)
+	}
+	if err := row.Scan(cols...); err != nil {
+		return kb, grant, err
+	}
+	return kb, grant, json.Unmarshal(tags, &kb.Tags)
+}
+
+// SaveKB 保存业务校验后的库基础信息，映射同空间重名约束。
+func (t txStore) SaveKB(ctx context.Context, kb governance.KnowledgeBase, create bool) error {
+	tags, err := json.Marshal(kb.Tags)
+	if err != nil {
+		return err
+	}
+	db := t.db.WithContext(ctx)
+	if create {
+		err = db.Exec(`INSERT INTO knowledge_bases(space_id,id,name,description,tags,status,visibility,bm25,vector,graph,created_by,created_at,updated_at,vector_profile_hash)
+		    VALUES(?,?,?,?,?::jsonb,?,?,?,?,?,?,?,?,NULLIF(?,'') )`, kb.SpaceID, kb.ID, kb.Name, kb.Description, string(tags), kb.Status, kb.Visibility, kb.Channels.BM25, kb.Channels.Vector, kb.Channels.Graph, kb.Creator.ID, kb.CreatedAt, kb.UpdatedAt, kb.VectorProfileHash).Error
+	} else {
+		err = db.Exec(`UPDATE knowledge_bases SET name=?,description=?,tags=?::jsonb,visibility=?,updated_at=? WHERE space_id=? AND id=?`, kb.Name, kb.Description, string(tags), kb.Visibility, kb.UpdatedAt, kb.SpaceID, kb.ID).Error
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "knowledge_bases_space_name" {
+		return governance.ErrNameTaken
+	}
+	return err
+}
+
+// Grant 返回指定用户的两项授权；未授权时返回空授权。
+func (t txStore) Grant(ctx context.Context, space, kb, user string) (governance.KBGrant, error) {
+	var grant governance.KBGrant
+	err := t.db.WithContext(ctx).Raw(`SELECT g.content_access,g.download_original,u.id,u.display_name,g.granted_at
+	    FROM knowledge_base_grants g JOIN knowledge_accounts u ON u.id=g.granted_by
+	    WHERE g.space_id=? AND g.kb_id=? AND g.user_id=?`, space, kb, user).Row().
+		Scan(&grant.ContentAccess, &grant.DownloadOriginal, &grant.GrantedBy.ID, &grant.GrantedBy.DisplayName, &grant.GrantedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return grant, err
+}
+
+// Grants 返回该库中的有效成员显式授权及授权人摘要，不包含正文信息。
+func (t txStore) Grants(ctx context.Context, space, kb string) ([]governance.KBGrant, error) {
+	rows, err := t.db.WithContext(ctx).Raw(`SELECT u.id,u.display_name,u.email,m.role,g.content_access,g.download_original,actor.id,actor.display_name,g.granted_at
+	    FROM knowledge_base_grants g JOIN knowledge_memberships m ON (m.space_id,m.user_id)=(g.space_id,g.user_id)
+	    JOIN knowledge_accounts u ON u.id=g.user_id AND u.status='active'
+	    JOIN knowledge_accounts actor ON actor.id=g.granted_by
+	    WHERE g.space_id=? AND g.kb_id=? ORDER BY u.id`, space, kb).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]governance.KBGrant, 0)
+	for rows.Next() {
+		var g governance.KBGrant
+		if err := rows.Scan(&g.Member.User.ID, &g.Member.User.DisplayName, &g.Member.User.Email, &g.Member.Role, &g.ContentAccess, &g.DownloadOriginal, &g.GrantedBy.ID, &g.GrantedBy.DisplayName, &g.GrantedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, g)
+	}
+	return items, rows.Err()
+}
+
+// SaveGrant 替换显式授权；两项均取消时删除行，成员移除由复合外键级联清理。
+func (t txStore) SaveGrant(ctx context.Context, space, kb string, g governance.KBGrant) error {
+	db := t.db.WithContext(ctx)
+	if !g.ContentAccess && !g.DownloadOriginal {
+		return db.Exec(`DELETE FROM knowledge_base_grants WHERE space_id=? AND kb_id=? AND user_id=?`, space, kb, g.Member.User.ID).Error
+	}
+	return db.Exec(`INSERT INTO knowledge_base_grants(space_id,kb_id,user_id,content_access,download_original,granted_by,granted_at)
+	    VALUES(?,?,?,?,?,?,?) ON CONFLICT (space_id,kb_id,user_id) DO UPDATE SET content_access=excluded.content_access,
+	    download_original=excluded.download_original,granted_by=excluded.granted_by,granted_at=excluded.granted_at`, space, kb, g.Member.User.ID, g.ContentAccess, g.DownloadOriginal, g.GrantedBy.ID, g.GrantedAt).Error
+}
+
+// AuditKB 将一次成功变更连同前后值写入治理事务；失败时返回数据库错误。
+func (t txStore) AuditKB(ctx context.Context, actor, space, kb, requestID, action, target string, changes map[string]any) error {
+	metadata := governance.AuditMetadataFromContext(ctx)
+	body, err := json.Marshal(changes)
+	if err != nil {
+		return err
+	}
+	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(actor_id,actor_ref,actor_type,space_id,kb_id,request_id,action,target_id,resource_type,ip,user_agent,changes)
+	    VALUES(?,?,'user',?,?,?,?,?,?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, actor, space, kb, requestID, action, target, governance.AuditResourceType(action), metadata.IP, metadata.UserAgent, string(body)).Error
+}

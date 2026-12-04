@@ -10,6 +10,9 @@
 # WeKnora 是本机单独检出的上游研究源码，不作为本项目源码导入。
 /baseline/WeKnora/
 
+# OpenSandbox SQLite 状态持久化在后端 Compose 同级目录，属于运行数据而非源码。
+/back/deploy/opensandbox-data/
+
 # 通用缓存与运行日志可能产生于不同工作目录，统一防止入库。
 .venv/
 __pycache__/

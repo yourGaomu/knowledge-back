@@ -1,0 +1,52 @@
+# OpenSandbox 生命周期服务配置；API Key 通过容器环境变量注入，不写在文件中。
+
+[server]
+# 在 OpenSandbox 容器网络中监听，供后端专用网络访问。
+host = "0.0.0.0"
+port = 8090
+# MyAI 单次解析任务最多 60 秒，为创建和清理留出余量。
+max_sandbox_timeout_seconds = 120
+
+[proxy]
+# Server 与临时沙盒使用不同 Docker 网络，需通过 Docker 发布的宿主机端口访问。
+resolve_internal = false
+
+[log]
+level = "INFO"
+
+[runtime]
+type = "docker"
+# 与 OpenSandbox Server release-1.1.0 配套，并按官方发布清单固定镜像摘要。
+execd_image = "docker.io/opensandbox/execd:release-1.1.0@sha256:e11fdd6fa641329a1fe5298e71c8dd2afca742674fe48bc855b2ff6715512829"
+
+[egress]
+# 只有请求携带 NetworkPolicy 时才启动的出站策略旁路容器；解析沙盒统一使用默认拒绝策略。
+# 使用与 Server 同一发行版的 egress 镜像，并按官方发布清单固定摘要。
+image = "docker.io/opensandbox/egress:release-1.1.0@sha256:56429c89b7175c2a24af62ca93a99776f03ea67a0beb74d63c8ddb34ff16fd97"
+# dns+nft 同时执行域名策略和 nftables IP 过滤，避免仅依赖 DNS 时通过直连 IP 绕过策略。
+mode = "dns+nft"
+# 沙盒 IPv6 不用于解析；关闭 IPv6 出站，避免策略旁路。
+disable_ipv6 = true
+
+[docker]
+# 文档解析沙盒位于独立默认 bridge 网络，不加入业务容器网络。
+network_mode = "bridge"
+# OpenSandbox 在容器中运行，返回给 Go SDK 的数据平面端点使用宿主机网关名。
+host_ip = "host.docker.internal"
+# 每个临时沙盒使用的宿主机端口范围；release-1.1.0 会将端口发布到 0.0.0.0，必须另配宿主机防火墙。
+port_range_min = 40000
+port_range_max = 60000
+# 限制沙盒容器能力，禁止提权。
+drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+no_new_privileges = true
+# 避免 Python 文档解析并发时容器 PID 上限过低。
+pids_limit = 4096
+
+[ingress]
+# Go SDK 直接连接每个沙盒的 execd 端点。
+mode = "direct"
+
+[store]
+# SQLite 仅保存 OpenSandbox 自身的生命周期元数据，不是 MyAI 的业务数据库。
+type = "sqlite"
+path = "/data/opensandbox.db"

@@ -1,0 +1,131 @@
+# 后端与 OpenSandbox 部署
+
+本目录提供两个独立 Compose：`compose.backend.yaml` 部署 MyAI 后端及其独立 PostgreSQL、Redis；`compose.opensandbox.yaml` 部署 OpenSandbox。后端 Go API 与 Python gRPC Parser 是两个独立进程，因此 GitHub Actions 会发布两个 GHCR 镜像。后端服务器只需拉取镜像，不需要源码、Go 或 Python 构建环境。
+
+## 镜像工作流
+
+后端项目位于仓库的 `back/` 目录；仓库级 `../.github/workflows/publish-backend-images.yml` 在推送到 `main` 或 `back-v*` 标签时运行后端 Go/Python 测试，通过后推送镜像；Pull Request 运行测试但不发布镜像。工作流的 Docker 构建上下文限定为 `back/`。
+
+- `ghcr.io/yourgaomu/knowledge-back-api:main` 和 `:latest`
+- `ghcr.io/yourgaomu/knowledge-back-parser:main` 和 `:latest`
+- 对应不可变的 `:sha-<commit>` 镜像
+
+仓库必须启用 GitHub Actions。Workflow 在运行测试时启动临时 PostgreSQL、Redis 和 OpenSearch 2.19.3 服务，使真实数据库审计/MCP、索引发布、BM25 与 k-NN 集成测试进入发布门禁；OpenSandbox live 测试仍需隔离控制面和专用凭证，未配置时会明确跳过。Workflow 使用仓库自带 `GITHUB_TOKEN` 和 `packages: write` 发布到 GHCR，不需要另设发布 PAT。GitHub 官方支持用 `GITHUB_TOKEN` 配合 `packages: write` 从 Actions 发布容器镜像。私有镜像部署时，服务器需 `docker login ghcr.io`；同时要在 `.env` 配置 `KNOWLEDGE_OPENSANDBOX_IMAGE_USERNAME` 和只含 `read:packages` 权限的 `KNOWLEDGE_OPENSANDBOX_IMAGE_PASSWORD`，因为 OpenSandbox 的 Docker Runtime 独立拉取 Parser 镜像。不要为了省去凭证而公开企业 Parser 包。
+
+生产部署建议把 `.env` 中两个 `:main` 标签改成同一组 `:sha-...`，固定 Go 与 Python 镜像版本。
+
+## 部署顺序
+
+1. 安装 Docker Engine 和 Docker Compose Plugin，并确保服务器能拉取 GHCR 镜像。
+2. 从后端项目目录 `back/` 取出 `deploy/`。首次部署时在该目录将 `.env.example` 复制为 `.env`，填写镜像、对象存储、OpenSandbox 和强随机密钥；后续部署保留现有 `.env`，不要覆盖。不要提交 `.env`。
+3. 确认服务器已存在 `web_net`、`minio_net`、`opensearch_default` 和 `neo4j_default` Docker 网络。后端 Compose 会自行创建 `myai-knowledge-data` 与隔离的 `myai-knowledge-sandbox-control` 网络。外部 Nginx 容器加入 `web_net`，使用 `knowledge-edge:8080` 作为后端上游；宿主机本地诊断仍可使用 `127.0.0.1:8091`。后端入口不直接暴露公网。
+4. PostgreSQL、Redis 会由 `compose.backend.yaml` 创建在 `myai-knowledge-data` 私有网络中，不发布宿主机端口；数据库和队列数据分别保存到 `postgres_data`、`redis_data` 卷。后端启动后会创建供 OpenSandbox 控制面加入的隔离网络。
+5. 如需启用 BM25，在已有 OpenSearch 中由索引管理员先创建具体物理索引，例如 `bm25_chunks_cjk_v1`。运行服务不会自动创建索引，且运行凭证不应有建索引或删除索引权限。以下是必须匹配的 Mapping；分片和副本按集群容量另行设置：
+
+```http
+PUT bm25_chunks_cjk_v1
+Content-Type: application/json
+
+{
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "space_id": { "type": "keyword" },
+      "kb_id": { "type": "keyword" },
+      "version_id": { "type": "keyword" },
+      "text": { "type": "text", "analyzer": "cjk", "similarity": "BM25" },
+      "chunk_revision": { "type": "integer" },
+      "visible_from": { "type": "long" },
+      "visible_to": { "type": "long" }
+    }
+  }
+}
+```
+
+配置 `KNOWLEDGE_OPENSEARCH_URL` 和 `KNOWLEDGE_OPENSEARCH_BM25_INDEX` 指向该索引；Basic Auth 用户名和密码必须同时填写。后端启动时校验索引 UUID 及严格字段/CJK/BM25 Mapping，不兼容时失败关闭。向量检索依赖已配置的 BM25 服务，但 BM25-only 不需要 Embedding 配置。
+
+6. 如需向量检索，先在 `.env` 完整配置 `KNOWLEDGE_EMBEDDING_BASE_URL`、`KNOWLEDGE_EMBEDDING_MODEL`、`KNOWLEDGE_EMBEDDING_MODEL_VERSION`、`KNOWLEDGE_EMBEDDING_DIMENSIONS` 和密钥管理器提供的 `KNOWLEDGE_EMBEDDING_API_KEY`，并配置 OpenSearch 连接。该部署级密钥只进入 Go API 进程，通过受限 OpenAI-compatible Embedding 出站端口调用；不写数据库、日志、Asynq 或解析沙盒。V1 当前是单部署 Embedding Profile，不是空间 BYOK 凭证管理。
+7. 向量 Profile 由 Provider、Base URL 身份、模型/版本、`index_prefix+chunk_text_v1` 预处理、维度、`cosinesimil` 距离及 `unit_l2` 归一化组成。每一项都会参与 SHA-256；变更任一项须使用新物理索引并重建，不能修改已有向量索引 mapping。
+
+```bash
+cd deploy
+docker compose --env-file .env -f compose.backend.yaml pull api
+docker compose --env-file .env -f compose.backend.yaml up -d edge
+docker compose --env-file .env -f compose.backend.yaml run --rm --no-deps --entrypoint /app/knowledge-vector-index api
+```
+
+一次性命令只创建精确名称 `vec_chunks_<Profile SHA-256>` 的空 OpenSearch 物理索引；同名已存在时会失败关闭，不会覆盖、清空或接管。初始化成功后再启动后端。完整 Embedding 配置存在时，Go 启动会校验 BM25/向量的物理索引身份和 mapping；向量索引缺失或 Profile 不一致时服务启动失败，不回退成 BM25-only 并谎报双通道可用。未启用向量时五项 Embedding 配置全部留空，知识库向量通道保持关闭。
+
+8. 启动后端：
+
+```bash
+cd deploy
+docker compose --env-file .env -f compose.backend.yaml pull
+docker compose --env-file .env -f compose.backend.yaml up -d
+docker compose --env-file .env -f compose.backend.yaml ps
+```
+
+9. 如要启用 OpenSandbox，先确认宿主机防火墙后端及公网网卡，并在启动沙盒前限制动态执行端口。Compose、execd 和 egress 镜像均按 [OpenSandbox release-1.1.0 官方 BOM](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/docs/releases/1.1.0.yaml) 固定摘要。该版本将临时端口发布到 `0.0.0.0`；TOML 配置没有 `publish_host` 选项，不能靠 `opensandbox.toml` 把端口绑定到 Docker bridge。依据该版本的 [Docker 端口分配实现](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/server/opensandbox_server/services/docker/port_allocator.py) 和 [配置定义](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/server/opensandbox_server/config.py)，`host_ip = "host.docker.internal"` 只决定返回给 Go SDK 的端点地址，不限制监听网卡。可在使用 Docker iptables 防火墙后端时，对公网入口网卡设置以下规则（将 `eth0` 换成实际公网网卡；规则在启动 OpenSandbox 前加入）：
+
+```bash
+# 查看默认公网路由并人工确认网卡名称，不要直接假定为 eth0。
+ip -4 route show default
+
+# 以 root 执行；仅当 Docker 使用 iptables 防火墙后端且 DOCKER-USER 链已存在时执行。
+EXT_IF=eth0
+iptables -C DOCKER-USER -i "$EXT_IF" -p tcp -m conntrack --ctorigdstport 40000:60000 -j DROP 2>/dev/null \
+  || iptables -I DOCKER-USER 1 -i "$EXT_IF" -p tcp -m conntrack --ctorigdstport 40000:60000 -j DROP
+iptables -C DOCKER-USER -i "$EXT_IF" -p udp -m conntrack --ctorigdstport 40000:60000 -j DROP 2>/dev/null \
+  || iptables -I DOCKER-USER 1 -i "$EXT_IF" -p udp -m conntrack --ctorigdstport 40000:60000 -j DROP
+```
+
+`DOCKER-USER` 中的 `--ctorigdstport` 匹配 Docker DNAT 前的宿主机发布端口。IPv6 已启用且公网可达时，必须在对应 IPv6 防火墙路径上建立同等拒绝规则；不得因 IPv4 规则存在就假定 IPv6 也已隔离。若 Docker 使用 nftables 后端，上述 iptables 命令不适用，应在宿主机自己的转发防火墙链中实现并实测等效规则。规则需要通过服务器实际使用的防火墙管理器持久化，并确保 Docker 重启后仍在 `DOCKER-USER` 链中；云安全组也应拒绝公网入站 TCP/UDP `40000-60000` 作为额外防护。不得清空或重建 Docker 管理的防火墙链。
+10. 启动 OpenSandbox：
+
+```bash
+docker compose --env-file .env -f compose.opensandbox.yaml pull
+docker compose --env-file .env -f compose.opensandbox.yaml up -d
+docker compose --env-file .env -f compose.opensandbox.yaml ps
+```
+
+两个 Compose 通过 `myai-knowledge-sandbox-control` 私有 Docker 网络通信，不需要把 OpenSandbox API 发布到公网。`OPENSANDBOX_HOST_PORT` 仅绑定宿主机 loopback 用于健康诊断。**OpenSandbox release-1.1.0 创建的临时执行端口会发布在所有 IPv4 主机网卡上**，所以必须完成上一节的宿主机/云侧入站过滤；`opensandbox.toml` 的 `host_ip` 不是绑定控制项。上线验收时要同时确认：公网侧无法访问临时执行端口，Go 后端仍能通过 `host.docker.internal` 连接它。解析请求固定发送 `defaultAction=deny` 且不配置任何允许规则；`opensandbox.toml` 同时启用 `dns+nft` 并关闭沙盒 IPv6，避免通过直接 IP 或 IPv6 绕过域名策略。该限制意味着解析沙盒不应访问互联网、Embedding 服务、PostgreSQL、Redis、MinIO 或 OpenSearch；模型密钥和业务凭证不会传入沙盒。
+
+## 验收
+
+```bash
+# 后端入口健康检查。
+curl --fail http://127.0.0.1:8091/healthz
+
+# OpenSandbox 主机诊断端口只绑定 localhost；health 路由无需 API Key。
+curl --fail http://127.0.0.1:8090/health
+```
+
+执行器接口、策略容器及解析入口可在独立隔离环境运行真实验收。设置 `KNOWLEDGE_TEST_OPENSANDBOX_ENDPOINT`、`KNOWLEDGE_TEST_OPENSANDBOX_API_KEY` 和 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE` 后，从仓库根目录运行：
+
+```bash
+go test -count=1 -v ./internal/ingest -run 'TestOpenSandboxLive(DefaultDeny|ParserRoundTrip)'
+```
+
+拒绝出站用例会在一次性合成沙盒中直连尝试公共 IPv4 和 IPv6 地址，并要求连接均失败；解析往返用例要求测试镜像是含 `parser_worker/sandbox_task.py` 及其依赖的 Parser 镜像，实际检查文件上传、Protobuf IR 下载及来源行号。两个用例都会清理一次性沙盒。可用 `KNOWLEDGE_TEST_OPENSANDBOX_PROTOCOL`、`KNOWLEDGE_TEST_OPENSANDBOX_TASK` 指定测试协议或镜像内解析入口；私有镜像凭证通过 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_USERNAME` 与 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_PASSWORD` 成对提供。不要把生产控制面凭证写入 `.env.example` 或提交到仓库。
+
+随后登录管理端“系统健康”页，确认 `OpenSandbox 沙盒解析` 显示“已配置”，运行合成测试，再切换解析模式并上传一份测试文档。OpenSandbox Docker Runtime 需要挂载 Docker Socket；该权限可控制宿主机 Docker，请限制该服务所在网络、妥善保管 API Key，并避免开放控制 API 或 Docker bridge 动态端口到公网。OpenSandbox API Key 仅传给生命周期服务；GHCR 读取 PAT 只用于服务端拉取镜像，不会注入解析沙盒。未运行隔离环境实测前，不应将配置文件语法检查或单元测试视为 OpenSandbox 已验收。
+
+后台通过 Go API 拉取公开链接。启用该功能的部署需要可解析真实公网地址的 DNS，以及到目标站点标准 HTTP/HTTPS 端口的出站连接。若代理的 Fake-IP DNS 返回 `198.18.0.0/15` 等保留地址，出站校验会拒绝导入。部署验收可从管理端导入一个公开静态网页和一份公开 PDF，确认两者进入解析时间线。
+
+## 文件大小和断点续传
+
+- 正式管理端上传首版或新版走 S3 Multipart：8 MiB/片、单文件最多 3 片并行。中断后可在 24 小时内重选同一原件，已确认的分片不再重传。空间、知识库及账号不能互相复用会话。
+- `KNOWLEDGE_MAX_FILE_MIB` 默认 `64`、可配 `1–128`，适用于本地分片上传和 URL 文件直链；`KNOWLEDGE_URL_HTML_MIB` 默认 `4`、可配 `1–16`，适用于静态网页抓取。更新后端 `.env` 并重建 Go API 容器后生效；无需放大 Nginx 到整个文件的大小。外层代理须允许至少 8 MiB 的分片请求，并给合并确认留下至少 75 秒读超时。
+- 原件对象桶需要支持发起/列举/写入/合并/终止 Multipart，以及读取和删除原件对象。不完整会话由后端回收；可额外设置延迟大于 24 小时的对象桶规则，仅终止未完成的 Multipart，用于清理数据库未登记的孤立上传。不要对正式原件配置按本地上传会话过期删除的规则。
+- 解析仍需整份文件进入 Go/Python 处理，调大上限前按实际格式和并发压测容器内存。PDF 页数、Office 解包大小、解析时限和 IR 预算不随文件上限提高。
+
+## 更新镜像
+
+在 GitHub Actions 对应工作流显示成功后，在服务器执行：
+
+```bash
+docker compose --env-file .env -f compose.backend.yaml pull
+docker compose --env-file .env -f compose.backend.yaml up -d
+```
+
+此命令不重建镜像；PostgreSQL、Redis 和 API 日志使用 Compose named volume，OpenSandbox SQLite 元数据保存在 `deploy/opensandbox-data/`（相对 `compose.opensandbox.yaml` 的同级目录）中，普通容器重建会保留本地数据。不要使用 `docker compose down -v`，除非确实要删除 PostgreSQL、Redis 或 API 日志数据卷。
