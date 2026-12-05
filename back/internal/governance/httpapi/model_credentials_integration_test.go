@@ -62,6 +62,10 @@ func TestPostgresSpaceModelCredentialsAndEgress(t *testing.T) {
 	const key = "fixture-testing-alpha-key-7580"
 	body := fmt.Sprintf(`{"endpoint_id":%q,"endpoint_version":1,"name":"空间测试密钥","api_key":%q,"verify":false}`, endpoint.ID, key)
 	expect(t, call(h, "POST", other+"/credentials", body, &otherOwner, origin), http.StatusNotFound, "endpoint_not_approved")
+	if _, err := svc.CreateSpaceModelCredential(ctx, owner.cookie.Value, spaceID, endpoint.ID,
+		"11111111-1111-4111-8111-111111111111", "外发拒绝测试", governance.ModelCredentialInput{APIKey: key, Verify: true}); err != governance.ErrEgressNotAuthorized {
+		t.Fatalf("空间外发默认关闭时创建凭证应返回 ErrEgressNotAuthorized，实际：%T %v", err, err)
+	}
 	expect(t, call(h, "POST", space+"/credentials", strings.Replace(body, `"verify":false`, `"verify":true`, 1), &owner, origin),
 		http.StatusForbidden, "egress_not_authorized")
 	created := call(h, "POST", space+"/credentials", body, &admin, origin)

@@ -100,7 +100,7 @@ func (s *Service) saveSpaceModelKey(ctx context.Context, secret, requestID strin
 		return ModelCredential{}, err
 	}
 	draft.Envelope = &envelope
-	probe := credentialProbe{credential: draft, endpoint: endpoint, expectedRevision: previousRevision, candidate: true}
+	probe := credentialProbe{credential: draft, scopeSpace: space, endpoint: endpoint, expectedRevision: previousRevision, candidate: true}
 	if input.Verify {
 		probe, err = s.prepareCredentialProbe(ctx, secret, probe, input.CredentialProbeOptions)
 		if err != nil {
@@ -269,16 +269,11 @@ func savePlatformModelCredential(ctx context.Context, tx Tx, vault interface {
 	if vault == nil || !validModelKey(key) {
 		return ErrValidation
 	}
-	items, err := tx.ModelCredentials(ctx, "platform")
-	if err != nil {
+	item, err := tx.PlatformModelCredential(ctx, endpoint.ID, false)
+	if errors.Is(err, ErrNotFound) {
+		item = StoredModelCredential{}
+	} else if err != nil {
 		return err
-	}
-	var item StoredModelCredential
-	for _, candidate := range items {
-		if candidate.EndpointID == endpoint.ID {
-			item = StoredModelCredential{ModelCredential: candidate}
-			break
-		}
 	}
 	previousRevision := int64(0)
 	if item.ID == "" {
@@ -335,19 +330,12 @@ func (s *Service) RevokePlatformModelCredential(ctx context.Context, secret, end
 		if err != nil {
 			return err
 		}
-		items, err := tx.ModelCredentials(ctx, "platform")
+		item, err := tx.PlatformModelCredential(ctx, endpointID, false)
+		if errors.Is(err, ErrNotFound) || err == nil && item.Status == CredentialRevoked {
+			return ErrNotFound
+		}
 		if err != nil {
 			return err
-		}
-		var item StoredModelCredential
-		for _, candidate := range items {
-			if candidate.EndpointID == endpointID {
-				item = StoredModelCredential{ModelCredential: candidate}
-				break
-			}
-		}
-		if item.ID == "" || item.Status == CredentialRevoked {
-			return ErrNotFound
 		}
 		if err := tx.LockModelCredential(ctx, "platform", item.ID); err != nil {
 			return err

@@ -83,7 +83,7 @@ func (s *Service) RequestKBEmbeddingRebuild(ctx context.Context, secret string, 
 		if err != nil {
 			return err
 		}
-		if err := tx.LockModelCredential(ctx, scope.Space, input.Binding.CredentialID); err != nil {
+		if err := lockKBModelCredential(ctx, tx, scope.Space, input.Binding.CredentialID); err != nil {
 			return err
 		}
 		endpoint, _, err := resolveKBModel(ctx, tx, scope.Space, input.Binding, string(modelruntime.Embed), true, false)

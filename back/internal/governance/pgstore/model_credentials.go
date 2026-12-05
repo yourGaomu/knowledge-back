@@ -44,9 +44,12 @@ const spaceCredentialColumns = `c.id,c.space_id,c.endpoint_id,e.name,c.endpoint_
 	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE b.space_id=c.space_id AND b.credential_id=c.id)`
 const spaceCredentialJoin = ` FROM knowledge_model_credentials c
 	JOIN knowledge_model_endpoints e ON e.id=c.endpoint_id JOIN knowledge_accounts u ON u.id=c.created_by`
-const sharedCredentialColumns = `c.id,'platform'::text,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,'platform_shared'::text,
+const sharedCredentialColumns = `c.id,'00000000-0000-0000-0000-000000000000'::uuid,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,'platform_shared'::text,
 	c.last_verify,u.id,u.display_name,c.created_at,c.rotated_at,
-	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE (?='' OR b.space_id=?) AND b.credential_id=c.id)`
+	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE b.credential_id=c.id)`
+const sharedCredentialColumnsForSpace = `c.id,'00000000-0000-0000-0000-000000000000'::uuid,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,'platform_shared'::text,
+	c.last_verify,u.id,u.display_name,c.created_at,c.rotated_at,
+	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE b.space_id=? AND b.credential_id=c.id)`
 const sharedCredentialJoin = ` FROM knowledge_platform_model_credentials c
 	JOIN knowledge_model_endpoints e ON e.id=c.endpoint_id JOIN knowledge_accounts u ON u.id=c.created_by`
 
@@ -55,15 +58,15 @@ func (t txStore) ModelCredentials(ctx context.Context, space string) ([]governan
 	var query string
 	var args []any
 	if space == "platform" {
-		query, args = `SELECT `+sharedCredentialColumns+sharedCredentialJoin+` ORDER BY (c.status='revoked'),c.created_at DESC,c.id`, []any{"", ""}
+		query = `SELECT ` + sharedCredentialColumns + sharedCredentialJoin + ` ORDER BY (c.status='revoked'),c.created_at DESC,c.id`
 	} else {
 		query = `SELECT * FROM (
 			SELECT ` + spaceCredentialColumns + spaceCredentialJoin + ` WHERE c.space_id=?
 			UNION ALL
-			SELECT ` + sharedCredentialColumns + sharedCredentialJoin + ` WHERE e.allowed_spaces_mode='all' OR
-				(e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?))
-		) credentials ORDER BY (status='revoked'),created_at DESC,id LIMIT 300`
-		args = []any{space, space, space, space}
+			SELECT ` + sharedCredentialColumnsForSpace + sharedCredentialJoin + ` WHERE e.allowed_spaces_mode='all' OR
+			(e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?))
+		) credentials ORDER BY (credentials.status='revoked'),credentials.created_at DESC,1 LIMIT 300`
+		args = []any{space, space, space}
 	}
 	rows, err := t.db.WithContext(ctx).Raw(query, args...).Rows()
 	if err != nil {
@@ -127,12 +130,22 @@ func (t txStore) ModelCredential(ctx context.Context, space, id string, withEnve
 		columns += ",c.envelope"
 	}
 	query := `SELECT ` + columns + sharedCredentialJoin + ` WHERE c.id=?`
-	args := []any{"", "", id}
+	args := []any{id}
 	if space != "platform" {
 		query += ` AND (e.allowed_spaces_mode='all' OR (e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?)))`
 		args = append(args, space)
 	}
 	return scanModelCredential(t.db.WithContext(ctx).Raw(query, args...).Row(), withEnvelope)
+}
+
+// PlatformModelCredential 按端点唯一键读取平台共享凭证，不扫描整个凭证目录。
+func (t txStore) PlatformModelCredential(ctx context.Context, endpointID string, withEnvelope bool) (governance.StoredModelCredential, error) {
+	columns := sharedCredentialColumns
+	if withEnvelope {
+		columns += ",c.envelope"
+	}
+	return scanModelCredential(t.db.WithContext(ctx).Raw(`SELECT `+columns+sharedCredentialJoin+
+		` WHERE c.endpoint_id=?`, endpointID).Row(), withEnvelope)
 }
 
 func scanModelCredential(row scanner, withEnvelope bool) (item governance.StoredModelCredential, err error) {

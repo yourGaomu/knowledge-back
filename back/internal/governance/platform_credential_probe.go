@@ -52,21 +52,10 @@ func (s *Service) VerifyPlatformModelCredential(ctx context.Context, secret, end
 		if endpoint.Status != ModelEndpointActive {
 			return ErrEndpointNotApproved
 		}
-		credentials, err := r.ModelCredentials(ctx, "platform")
-		if err != nil {
-			return err
-		}
-		var credentialID string
-		for _, item := range credentials {
-			if item.EndpointID == endpointID && item.Status != CredentialRevoked {
-				credentialID = item.ID
-				break
-			}
-		}
-		if credentialID == "" {
+		credential, err := r.PlatformModelCredential(ctx, endpointID, true)
+		if errors.Is(err, ErrNotFound) {
 			return ErrCredentialInvalid
 		}
-		credential, err := r.ModelCredential(ctx, "platform", credentialID, true)
 		if err != nil {
 			return err
 		}
@@ -193,8 +182,8 @@ func (platformCredentialProbeGate) Authorize(ctx context.Context, binding modelr
 			endpoint.BaseURL != binding.BaseURL || endpoint.Adapter != binding.Adapter || !slices.Contains(endpoint.Capabilities, string(capability)) {
 			return ErrEgressNotAuthorized
 		}
-		credential, err := r.ModelCredential(ctx, "platform", binding.CredentialID, true)
-		if err != nil || credential.Owner != "platform_shared" || credential.Status == CredentialRevoked ||
+		credential, err := r.PlatformModelCredential(ctx, binding.EndpointID, true)
+		if err != nil || credential.ID != binding.CredentialID || credential.Owner != "platform_shared" || credential.Status == CredentialRevoked ||
 			credential.Revision != probe.expectedRevision || credential.EndpointVersion != endpoint.Version || credential.Envelope == nil {
 			return ErrCredentialInvalid
 		}

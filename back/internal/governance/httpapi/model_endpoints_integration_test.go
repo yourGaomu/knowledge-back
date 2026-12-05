@@ -105,6 +105,9 @@ func TestPostgresPlatformModelEndpointContractAndScope(t *testing.T) {
 	expect(t, call(h, "PUT", kbSettingsPath, bindBody, &owner, origin), 200, `"credential_id":"`+credentials[0].ID+`"`)
 	spaceCredentials = call(h, "GET", spacePath+"/credentials", "", &owner, "")
 	expect(t, spaceCredentials, 200, `"bindings_count":1`)
+	if err := pool.Exec(`UPDATE knowledge_platform_model_credentials SET status='revoked',envelope=NULL WHERE id=?`, credentials[0].ID).Error; err == nil {
+		t.Fatal("PostgreSQL 应通过触发器拒绝直接吊销仍被知识库绑定的共享凭证")
+	}
 	otherEndpoints := call(h, "GET", otherSpacePath+"/model-endpoints", "", &otherOwner, "")
 	expect(t, otherEndpoints, 200, "[]")
 	otherCredentials := call(h, "GET", otherSpacePath+"/credentials", "", &otherOwner, "")

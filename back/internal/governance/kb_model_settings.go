@@ -100,7 +100,7 @@ func (s *Service) UpdateKBRerankSettings(ctx context.Context, secret, space, kb,
 			if !validKBModelBinding(binding) {
 				return ErrValidation
 			}
-			if err := tx.LockModelCredential(ctx, space, binding.CredentialID); err != nil {
+			if err := lockKBModelCredential(ctx, tx, space, binding.CredentialID); err != nil {
 				return err
 			}
 			if input.Enabled || prior.Binding == nil || *prior.Binding != binding {
@@ -121,6 +121,14 @@ func (s *Service) UpdateKBRerankSettings(ctx context.Context, secret, space, kb,
 				"max_chars_per_candidate": out.MaxChars, "timeout_ms": out.TimeoutMS})
 	})
 	return
+}
+
+func lockKBModelCredential(ctx context.Context, tx Tx, space, credentialID string) error {
+	if err := tx.LockModelCredential(ctx, space, credentialID); errors.Is(err, ErrNotFound) {
+		return ErrCredentialInvalid
+	} else {
+		return err
+	}
 }
 
 func validKBModelBinding(binding KBModelBinding) bool {

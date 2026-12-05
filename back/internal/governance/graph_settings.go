@@ -67,7 +67,7 @@ func (s *Service) UpdateKBGraphSettings(ctx context.Context, secret string, scop
 			if !validKBModelBinding(binding) {
 				return ErrValidation
 			}
-			if err := tx.LockModelCredential(ctx, scope.Space, binding.CredentialID); err != nil {
+			if err := lockKBModelCredential(ctx, tx, scope.Space, binding.CredentialID); err != nil {
 				return err
 			}
 			if _, _, err := resolveKBModel(ctx, tx, scope.Space, binding, string(modelruntime.Graph), true, false); err != nil {

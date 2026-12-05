@@ -82,6 +82,8 @@ type CredentialProbeOptions struct {
 // SpaceModelReader 在一致的治理快照内读取凭证和外发策略。
 type SpaceModelReader interface {
 	ModelEndpointReader
+	// PlatformModelCredential 按平台批准端点读取其唯一共享凭证；withEnvelope 控制是否加载密文。
+	PlatformModelCredential(ctx context.Context, endpointID string, withEnvelope bool) (StoredModelCredential, error)
 	// ModelEgressPolicy 按空间读取策略，未登记时返回关闭状态。
 	ModelEgressPolicy(ctx context.Context, space string) (ModelEgressPolicy, error)
 	// ModelCredentials 按空间列出脱敏凭证；列表从不读取密文列。
