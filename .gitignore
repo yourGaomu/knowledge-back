@@ -10,6 +10,9 @@
 # WeKnora 是本机单独检出的上游研究源码，不作为本项目源码导入。
 /baseline/WeKnora/
 
+# 前端是独立仓库，后端仓库只提交 back/ 及仓库级 CI 文件，避免误把前端嵌套仓库加入后端提交。
+/front/
+
 # OpenSandbox SQLite 状态持久化在后端 Compose 同级目录，属于运行数据而非源码。
 /back/deploy/opensandbox-data/
 

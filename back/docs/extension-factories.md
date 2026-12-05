@@ -11,7 +11,7 @@
 | 排序策略 | `single_channel` 保留单通道顺序；`rrf_v1` 按各通道名次融合（`k=60`）；重排注册 `rerank_off` 和 `rerank_bound_v1` | 正式入口在 BM25 与向量均启用时使用 `rrf_v1`，单通道保留该路排序；重排仍关闭。RRF 与重排已单测；权限与版本复核失败时不返回结果。 |
 | 模型协议 | `openai_embeddings`、`openai_chat`、`openai_multimodal_chat`、`cohere_rerank`、`bailian_rerank` | Embedding 已通过固定部署配置接入向量发布和查询，并经出站 Gate；聊天、VLM、Rerank 仍只有协议/工厂实现，尚未接完整生产治理配置。 |
 | 图谱抽取 | 独立 `GraphExtractor` 工厂，首个实现用 `openai_chat` 协议 | 解析 JSON 并在原文验证证据和 Unicode 偏移；抽取用途与聊天用途单独授权。尚未接图谱子任务、证据投影或 Neo4j。 |
-| 统一模型出站 | `modelruntime` 按能力构造 Provider，并用 `modelegress` 绑定唯一操作 | Embedding 使用部署级静态绑定 Gate；出站禁止环境代理、限制 DNS 应答、固定连接 IP、验证 TLS 主机名且不跟随重定向。空间级模型端点、BYOK 密钥治理和动态授权仍未接通。 |
+| 统一模型出站 | `modelruntime` 按能力构造 Provider，并用 `modelegress` 绑定唯一操作 | Embedding 使用部署级静态绑定 Gate；出站禁止环境代理、限制 DNS 应答、固定连接 IP、验证 TLS 主机名且不跟随重定向。平台端点目录 CRUD 正在接通；空间级模型端点授权、BYOK 密钥治理和动态授权仍未接通。 |
 
 ## 注册与运行契约
 

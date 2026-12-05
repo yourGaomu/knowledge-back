@@ -20,13 +20,17 @@
 2. 从后端项目目录 `back/` 取出 `deploy/`。首次部署时在该目录将 `.env.example` 复制为 `.env`，填写镜像、对象存储、OpenSandbox 和强随机密钥；后续部署保留现有 `.env`，不要覆盖。不要提交 `.env`。
 3. 确认服务器已存在 `web_net`、`minio_net`、`opensearch_default` 和 `neo4j_default` Docker 网络。后端 Compose 会自行创建 `myai-knowledge-data` 与隔离的 `myai-knowledge-sandbox-control` 网络。外部 Nginx 容器加入 `web_net`，使用 `knowledge-edge:8080` 作为后端上游；宿主机本地诊断仍可使用 `127.0.0.1:8091`。后端入口不直接暴露公网。
 4. PostgreSQL、Redis 会由 `compose.backend.yaml` 创建在 `myai-knowledge-data` 私有网络中，不发布宿主机端口；数据库和队列数据分别保存到 `postgres_data`、`redis_data` 卷。后端启动后会创建供 OpenSandbox 控制面加入的隔离网络。
-5. 如需启用 BM25，在已有 OpenSearch 中由索引管理员先创建具体物理索引，例如 `bm25_chunks_cjk_v1`。运行服务不会自动创建索引，且运行凭证不应有建索引或删除索引权限。以下是必须匹配的 Mapping；分片和副本按集群容量另行设置：
+5. 如需启用 BM25，在已有 OpenSearch 中由索引管理员先创建具体物理索引，例如 `bm25_chunks_cjk_v1`。运行服务不会自动创建或修改索引，且运行凭证不应有建索引或删除索引权限。新建索引时使用下列完整 Mapping；分片和副本按集群容量另行设置：
 
 ```http
 PUT bm25_chunks_cjk_v1
 Content-Type: application/json
 
 {
+  "settings": {
+    "number_of_shards": 1,
+    "number_of_replicas": 0
+  },
   "mappings": {
     "dynamic": "strict",
     "properties": {
@@ -36,13 +40,55 @@ Content-Type: application/json
       "text": { "type": "text", "analyzer": "cjk", "similarity": "BM25" },
       "chunk_revision": { "type": "integer" },
       "visible_from": { "type": "long" },
-      "visible_to": { "type": "long" }
+      "visible_to": { "type": "long" },
+      "tags": { "type": "keyword" },
+      "metadata_version": { "type": "integer" },
+      "metadata_schema_version": { "type": "integer" },
+      "metadata_attributes": {
+        "type": "nested",
+        "properties": {
+          "key": { "type": "keyword" },
+          "type": { "type": "keyword" },
+          "value_keyword": { "type": "keyword" },
+          "value_number": { "type": "double" },
+          "value_date": { "type": "date", "format": "strict_date" },
+          "value_boolean": { "type": "boolean" }
+        }
+      }
     }
   }
 }
 ```
 
-配置 `KNOWLEDGE_OPENSEARCH_URL` 和 `KNOWLEDGE_OPENSEARCH_BM25_INDEX` 指向该索引；Basic Auth 用户名和密码必须同时填写。后端启动时校验索引 UUID 及严格字段/CJK/BM25 Mapping，不兼容时失败关闭。向量检索依赖已配置的 BM25 服务，但 BM25-only 不需要 Embedding 配置。
+对于已有 BM25 物理索引，升级前先由索引管理员确认现有 `space_id`、`kb_id`、`version_id`、`text`、`chunk_revision`、`visible_from`、`visible_to` 与 `tags` 字段类型和 CJK/BM25 设置正确，然后通过 `PUT /bm25_chunks_cjk_v1/_mapping` 以同一字段定义补齐元数据字段（若 `tags` 尚不存在也同时添加）：
+
+```http
+PUT bm25_chunks_cjk_v1/_mapping
+Content-Type: application/json
+
+{
+  "properties": {
+    "tags": { "type": "keyword" },
+    "metadata_version": { "type": "integer" },
+    "metadata_schema_version": { "type": "integer" },
+    "metadata_attributes": {
+      "type": "nested",
+      "properties": {
+        "key": { "type": "keyword" },
+        "type": { "type": "keyword" },
+        "value_keyword": { "type": "keyword" },
+        "value_number": { "type": "double" },
+        "value_date": { "type": "date", "format": "strict_date" },
+        "value_boolean": { "type": "boolean" }
+      }
+    }
+  }
+}
+```
+
+这是 OpenSearch 的增量 Mapping 更新：保留现有索引 UUID、数据和知识库发布目标；不要删索引、改名或创建新 UUID，否则现有知识库绑定的发布目标不会自动迁移。若现有字段类型不兼容，当前版本不提供自动重建/切换流程，须先安排受控索引迁移，不能直接滚动升级服务。
+
+026 数据迁移会为所有已发布且仍活动的知识库文档登记一次元数据投影，索引 Worker 在启动校验通过后逐批补齐新字段并刷新；迁移期间这些文档的 `metadata_sync` 为 `pending`，完成后恢复为 `synced`。配置 `KNOWLEDGE_OPENSEARCH_URL` 和 `KNOWLEDGE_OPENSEARCH_BM25_INDEX` 指向原物理索引；Basic Auth 用户名和密码必须同时填写。后端启动时校验索引 UUID 及严格字段/CJK/BM25 Mapping，不兼容时失败关闭。向量检索依赖已配置的 BM25 服务，但 BM25-only 不需要 Embedding 配置。
 
 6. 如需向量检索，先在 `.env` 完整配置 `KNOWLEDGE_EMBEDDING_BASE_URL`、`KNOWLEDGE_EMBEDDING_MODEL`、`KNOWLEDGE_EMBEDDING_MODEL_VERSION`、`KNOWLEDGE_EMBEDDING_DIMENSIONS` 和密钥管理器提供的 `KNOWLEDGE_EMBEDDING_API_KEY`，并配置 OpenSearch 连接。该部署级密钥只进入 Go API 进程，通过受限 OpenAI-compatible Embedding 出站端口调用；不写数据库、日志、Asynq 或解析沙盒。V1 当前是单部署 Embedding Profile，不是空间 BYOK 凭证管理。
 7. 向量 Profile 由 Provider、Base URL 身份、模型/版本、`index_prefix+chunk_text_v1` 预处理、维度、`cosinesimil` 距离及 `unit_l2` 归一化组成。每一项都会参与 SHA-256；变更任一项须使用新物理索引并重建，不能修改已有向量索引 mapping。
@@ -55,6 +101,29 @@ docker compose --env-file .env -f compose.backend.yaml run --rm --no-deps --entr
 ```
 
 一次性命令只创建精确名称 `vec_chunks_<Profile SHA-256>` 的空 OpenSearch 物理索引；同名已存在时会失败关闭，不会覆盖、清空或接管。初始化成功后再启动后端。完整 Embedding 配置存在时，Go 启动会校验 BM25/向量的物理索引身份和 mapping；向量索引缺失或 Profile 不一致时服务启动失败，不回退成 BM25-only 并谎报双通道可用。未启用向量时五项 Embedding 配置全部留空，知识库向量通道保持关闭。
+
+### 可选：模型凭证 KEK 密钥环预配置
+
+`KNOWLEDGE_CREDENTIAL_KEK_CURRENT` 与 KEK 来源可以同时留空；可通过 `KNOWLEDGE_CREDENTIAL_KEKS_FILE` 指向只读挂载的密钥文件（推荐），或在受控环境用 `KNOWLEDGE_CREDENTIAL_KEKS_JSON` 内联 JSON，二选一。两项都提供时，Go 启动会校验当前版本及最多 16 把 32 字节 Base64 KEK，并在平台管理员“实例运行配置”页显示是否已加载。任一只提供一项或密钥环无效时服务拒绝启动，不会将密钥写到日志、数据库、Asynq 或解析容器。
+
+示例结构如下，值必须是本机或密钥管理系统生成的随机密钥，不要使用此占位文本或提交真实值：
+
+```dotenv
+KNOWLEDGE_CREDENTIAL_KEK_CURRENT=kek-2026-01
+KNOWLEDGE_CREDENTIAL_KEKS_FILE=/run/secrets/knowledge-credential-keks.json
+```
+
+空间模型凭证管理需要装载 KEK 密钥环，并完成后端数据库迁移。平台管理员先登记端点，空间 Owner/Admin 再授权外发能力并保存自己的密钥。连接验证发送合成样例，可为企业端点指定测试模型。生产 KEK 应由受控部署密钥设施注入；轮换期间保留新旧版本，完成并验收数据库 DEK 重包后再移除旧版本。平台共享凭证与知识库模型绑定另有上线门槛。
+
+生产 Compose 可用 `compose.credential-secrets.yaml` 作为可选覆盖，不把 KEK 内容放进 `.env`：在 `deploy/.env` 设置 `KNOWLEDGE_CREDENTIAL_KEK_CURRENT` 和 `KNOWLEDGE_CREDENTIAL_KEKS_HOST_FILE`，将宿主机的 secret 文件权限限制为部署管理员可读，然后使用两个 Compose 文件共同运行：
+
+```bash
+cd deploy
+docker compose --env-file .env -f compose.backend.yaml -f compose.credential-secrets.yaml config --quiet
+docker compose --env-file .env -f compose.backend.yaml -f compose.credential-secrets.yaml up -d
+```
+
+该覆盖只将 KEK 文件作为只读 Compose Secret 挂给 Go API，解析器容器不获得该 Secret。不要在 `deploy/.env` 同时设置 `KNOWLEDGE_CREDENTIAL_KEKS_JSON`；若无需密钥环则不添加此覆盖文件。
 
 8. 启动后端：
 
@@ -92,6 +161,10 @@ docker compose --env-file .env -f compose.opensandbox.yaml ps
 
 ## 验收
 
+配置图谱投影时，先在目标 Neo4j 数据库执行 [neo4j-constraints.cypher](neo4j-constraints.cypher)，再在后端 `.env` 中配置 `KNOWLEDGE_NEO4J_URL`、`KNOWLEDGE_NEO4J_DATABASE`、`KNOWLEDGE_NEO4J_WRITE_USER` 和 `KNOWLEDGE_NEO4J_WRITE_PASSWORD`。Neo4j Query API 连接使用 HTTPS，回环测试地址可用 HTTP。图谱 Worker 需要正式 BM25 发布索引和空间凭证密钥环。`KNOWLEDGE_GRAPH_*_DAILY_*` 控制每 UTC 日的请求次数及待抽取原文 MiB。装配后可在“知识库设置 → 图谱抽取”绑定已有空间凭证，健康页会报告 Neo4j 探针和 `knowledge-graph` 队列。
+
+配置 `KNOWLEDGE_NEO4J_READ_USER` 和 `KNOWLEDGE_NEO4J_READ_PASSWORD` 后开放图谱证据查询、混合检索的图谱通道及 MCP `query_graph`。读取账号应仅具备目标图数据库的读取权限，用户名须与写入账号不同。用配置过图谱抽取的知识库执行一次实体查询，核对返回来源可定位到当前版本，再用无库访问权的成员或 Token 验证拒绝路径。
+
 ```bash
 # 后端入口健康检查。
 curl --fail http://127.0.0.1:8091/healthz
@@ -109,6 +182,8 @@ go test -count=1 -v ./internal/ingest -run 'TestOpenSandboxLive(DefaultDeny|Pars
 拒绝出站用例会在一次性合成沙盒中直连尝试公共 IPv4 和 IPv6 地址，并要求连接均失败；解析往返用例要求测试镜像是含 `parser_worker/sandbox_task.py` 及其依赖的 Parser 镜像，实际检查文件上传、Protobuf IR 下载及来源行号。两个用例都会清理一次性沙盒。可用 `KNOWLEDGE_TEST_OPENSANDBOX_PROTOCOL`、`KNOWLEDGE_TEST_OPENSANDBOX_TASK` 指定测试协议或镜像内解析入口；私有镜像凭证通过 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_USERNAME` 与 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_PASSWORD` 成对提供。不要把生产控制面凭证写入 `.env.example` 或提交到仓库。
 
 随后登录管理端“系统健康”页，确认 `OpenSandbox 沙盒解析` 显示“已配置”，运行合成测试，再切换解析模式并上传一份测试文档。OpenSandbox Docker Runtime 需要挂载 Docker Socket；该权限可控制宿主机 Docker，请限制该服务所在网络、妥善保管 API Key，并避免开放控制 API 或 Docker bridge 动态端口到公网。OpenSandbox API Key 仅传给生命周期服务；GHCR 读取 PAT 只用于服务端拉取镜像，不会注入解析沙盒。未运行隔离环境实测前，不应将配置文件语法检查或单元测试视为 OpenSandbox 已验收。
+
+发布 PDF 派生页功能时，同步更新 API、常驻 Python Parser 和 OpenSandbox 使用的 Parser 镜像。页图按查询时的活动解析策略生成。常驻 gRPC 与沙盒共用 Poppler 渲染器，页图最长边为 1800 像素，总页数包含空白页。一次预览只生成所请求的一页，产物不进入持久化文件或共享 HTTP 缓存。沙盒镜像需支持 `sandbox_task.py --preview-page`，可通过上面的解析往返用例验证。
 
 后台通过 Go API 拉取公开链接。启用该功能的部署需要可解析真实公网地址的 DNS，以及到目标站点标准 HTTP/HTTPS 端口的出站连接。若代理的 Fake-IP DNS 返回 `198.18.0.0/15` 等保留地址，出站校验会拒绝导入。部署验收可从管理端导入一个公开静态网页和一份公开 PDF，确认两者进入解析时间线。
 

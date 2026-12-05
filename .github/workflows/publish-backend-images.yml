@@ -74,6 +74,20 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 20
+      neo4j:
+        image: neo4j:5.26.22-community
+        env:
+          NEO4J_AUTH: neo4j/knowledge-test-password
+          NEO4J_server_memory_heap_initial__size: 512m
+          NEO4J_server_memory_heap_max__size: 512m
+          NEO4J_server_memory_pagecache_size: 256m
+        ports:
+          - 7474:7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p knowledge-test-password 'RETURN 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
       opensearch:
         image: opensearchproject/opensearch:2.19.3
         env:
@@ -88,6 +102,11 @@ jobs:
       KNOWLEDGE_GOVERNANCE_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable
       # 发布联测使用临时 Redis 队列和 OpenSearch 2.19.3 k-NN 节点。
       KNOWLEDGE_TEST_REDIS_ADDR: 127.0.0.1:6379
+      # 图谱投影、权限回查、别名证据与撤下清理使用独立 Neo4j Community 数据库。
+      KNOWLEDGE_TEST_NEO4J_URL: http://127.0.0.1:7474
+      KNOWLEDGE_TEST_NEO4J_DATABASE: neo4j
+      KNOWLEDGE_TEST_NEO4J_USER: neo4j
+      KNOWLEDGE_TEST_NEO4J_PASSWORD: knowledge-test-password
       KNOWLEDGE_TEST_OPENSEARCH_URL: http://127.0.0.1:9200
       KNOWLEDGE_TEST_KNN_URL: http://127.0.0.1:9200
     steps:
@@ -122,18 +141,53 @@ jobs:
           echo "OpenSearch 在 120 秒内未就绪" >&2
           exit 1
 
-      - name: 运行 Go 测试与静态检查
+      - name: 等待 Neo4j HTTP Query API 就绪
         run: |
-          go test ./...
-          go vet ./...
-        working-directory: back
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --show-error \
+              --user "$KNOWLEDGE_TEST_NEO4J_USER:$KNOWLEDGE_TEST_NEO4J_PASSWORD" \
+              --header 'Content-Type: application/json' \
+              --data '{"statement":"RETURN 1 AS ready"}' \
+              "$KNOWLEDGE_TEST_NEO4J_URL/db/$KNOWLEDGE_TEST_NEO4J_DATABASE/query/v2" \
+              | grep --quiet '"ready"'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Neo4j HTTP Query API 在 120 秒内未就绪" >&2
+          exit 1
 
-      - name: 安装 Python 解析器依赖
-        run: python -m pip install -r parser_worker/requirements.txt
+      - name: 安装 Python 与 PDF 渲染测试依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils util-linux
+          python -m pip install -r parser_worker/requirements.txt
         working-directory: back
 
       - name: 运行 Python 解析器测试
         run: python -m unittest discover -s parser_worker -v
+        working-directory: back
+
+      - name: 运行 Go 测试与真实解析预览联调
+        run: |
+          export KNOWLEDGE_PARSER_ADDR=127.0.0.1:15051
+          export KNOWLEDGE_PARSER_TOKEN="$(openssl rand -hex 32)"
+          export KNOWLEDGE_PARSER_TEST_ADDR="$KNOWLEDGE_PARSER_ADDR"
+          export KNOWLEDGE_PARSER_TEST_TOKEN="$KNOWLEDGE_PARSER_TOKEN"
+          python parser_worker/server.py > "$RUNNER_TEMP/knowledge-parser-test.log" 2>&1 &
+          parser_pid=$!
+          trap 'kill "$parser_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if python -c 'import socket; socket.create_connection(("127.0.0.1", 15051), timeout=0.5).close()' 2>/dev/null; then
+              go test ./...
+              go vet ./...
+              exit 0
+            fi
+            kill -0 "$parser_pid"
+            sleep 1
+          done
+          echo "测试解析器未就绪" >&2
+          exit 1
         working-directory: back
 
   publish:

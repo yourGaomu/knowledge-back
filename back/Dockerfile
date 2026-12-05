@@ -36,6 +36,10 @@ FROM python:3.12-slim-bookworm AS parser
 # PYTHONDONTWRITEBYTECODE 禁止写 pyc；PYTHONUNBUFFERED 让启动状态及时出现在容器输出。
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+# Poppler 只在 Python 解析镜像中运行；CJK 字符映射和字体用于渲染未嵌字体的中文 PDF。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends poppler-utils poppler-data fonts-noto-cjk util-linux \
+    && rm -rf /var/lib/apt/lists/*
 # 将解析入口和生成的 parser 包放在同一模块查找路径下。
 WORKDIR /app/parser_worker
 # 按 requirements.txt 安装具体版本；不为镜像保留 pip 缓存。

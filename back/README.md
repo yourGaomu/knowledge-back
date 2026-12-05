@@ -41,6 +41,15 @@ docker compose ps
 
 默认 API 网关只绑定宿主机 `127.0.0.1:8181`。生产环境从 GHCR 拉取后端镜像、Nginx 接入及 OpenSandbox 部署说明见 [`deploy/README.md`](deploy/README.md)。后端镜像由仓库级 [GitHub Actions](../.github/workflows/publish-backend-images.yml) 测试并发布。
 
+本地运行 PDF 派生页测试，需要将 Poppler 的 `pdfinfo` 和 `pdftoppm` 放入 PATH。Linux 同时需要 `util-linux` 的 `prlimit`。解析镜像已安装这些工具。
+
+修改 `parser/v1/parser.proto` 后，在 `back/` 目录使用 protoc 29.3、protoc-gen-go 1.36.11 和 protoc-gen-go-grpc 1.6.1 同步 Go 绑定，并在开发虚拟环境用 grpcio-tools 1.78.0 同步 Python 绑定。
+
+```sh
+protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative parser/v1/parser.proto
+python -m grpc_tools.protoc -I. --python_out=parser_worker --grpc_python_out=parser_worker parser/v1/parser.proto
+```
+
 ## 项目方案
 
 - [V1 决策记录](docs/v1-baseline.md)
