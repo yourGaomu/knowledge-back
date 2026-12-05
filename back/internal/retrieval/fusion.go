@@ -20,13 +20,13 @@ const (
 func NewFusionRegistry() (*registry.Registry[struct{}, governance.SearchFusion], error) {
 	return registry.New(
 		fusion(SingleChannel, 1, singleChannel{}),
-		fusion(RRFV1, 3, rrf{}),
+		fusion(RRFV1, governance.SearchMaxKBs+2, rrf{}),
 	)
 }
 
 func fusion(id string, channels int, strategy governance.SearchFusion) registry.Entry[struct{}, governance.SearchFusion] {
 	return registry.Entry[struct{}, governance.SearchFusion]{ID: id, Spec: registry.Spec{Version: 1, Capability: "fusion", Health: registry.LocalReady,
-		Limits: registry.Limits{InputBudget: "最多三路，每路及输出最多 50 条；单路策略只允许一路"}},
+		Limits: registry.Limits{InputBudget: "最多 20 个向量组及两个其他通道，每路及输出最多 50 条；单路策略只允许一路"}},
 		Build: func(_ context.Context, _ struct{}, m *registry.Monitor) (governance.SearchFusion, error) {
 			return observedFusion{strategy: strategy, maxChannels: channels, monitor: m}, nil
 		}}
@@ -89,6 +89,9 @@ func (rrf) Fuse(channels [][]governance.SearchMatch, limit int) []governance.Sea
 			}
 			if hit.VectorRank > 0 {
 				merged.VectorRank, merged.VectorScore = hit.VectorRank, hit.VectorScore
+			}
+			if hit.GraphRank > 0 {
+				merged.GraphRank, merged.GraphScore = hit.GraphRank, hit.GraphScore
 			}
 			merged.Score += 1 / float64(60+rank+1)
 			byID[id] = merged

@@ -7,22 +7,26 @@ import (
 )
 
 var (
-	ErrUnauthenticated   = errors.New("unauthenticated")
-	ErrCredentials       = errors.New("invalid_credentials")
-	ErrCurrentPassword   = errors.New("invalid_credentials")
-	ErrForbidden         = errors.New("forbidden")
-	ErrNotFound          = errors.New("not_found")
-	ErrValidation        = errors.New("validation_failed")
-	ErrPassword          = errors.New("password_policy")
-	ErrInviteInvalid     = errors.New("invitation_invalid")
-	ErrInviteReissue     = errors.New("invitation_reissue_required")
-	ErrEmailMismatch     = errors.New("invitation_email_mismatch")
-	ErrConflict          = errors.New("conflict")
-	ErrOwnerTransfer     = errors.New("owner_transfer_required")
-	ErrSpacePending      = errors.New("space_pending_owner")
-	ErrLastPlatformAdmin = errors.New("last_platform_admin")
-	ErrAlreadyMember     = errors.New("already_member")
-	ErrInvitePending     = errors.New("invitation_pending")
+	ErrUnauthenticated            = errors.New("unauthenticated")
+	ErrCredentials                = errors.New("invalid_credentials")
+	ErrCurrentPassword            = errors.New("invalid_credentials")
+	ErrForbidden                  = errors.New("forbidden")
+	ErrNotFound                   = errors.New("not_found")
+	ErrValidation                 = errors.New("validation_failed")
+	ErrPassword                   = errors.New("password_policy")
+	ErrInviteInvalid              = errors.New("invitation_invalid")
+	ErrInviteReissue              = errors.New("invitation_reissue_required")
+	ErrEmailMismatch              = errors.New("invitation_email_mismatch")
+	ErrConflict                   = errors.New("conflict")
+	ErrOwnerTransfer              = errors.New("owner_transfer_required")
+	ErrSpacePending               = errors.New("space_pending_owner")
+	ErrLastPlatformAdmin          = errors.New("last_platform_admin")
+	ErrAlreadyMember              = errors.New("already_member")
+	ErrInvitePending              = errors.New("invitation_pending")
+	ErrMetadataSchemaStale        = errors.New("stale_schema_version")
+	ErrDocumentMetadataStale      = errors.New("stale_metadata_version")
+	ErrModelEndpointName          = errors.New("model_endpoint_name_taken")
+	ErrModelCredentialUnavailable = errors.New("model_credentials_unavailable")
 )
 
 const (
@@ -86,9 +90,43 @@ type Member struct {
 }
 
 type Identity struct {
-	User        User         // Authenticated active account.
-	Memberships []Membership // Active spaces visible to this account.
-	Secret      string       // Session secret returned only at successful authentication.
+	User         User         // 当前认证的有效账号。
+	Memberships  []Membership // 当前账号可见的活动空间及角色。
+	Secret       string       // 当前会话或 API Token 原文，仅用于请求内复核，不序列化返回。
+	AuthMethod   string       // 认证方式：session 或 api_token。
+	APITokenID   string       // API Token 认证时使用的 Token UUID；会话认证时为空。
+	APITokenName string       // API Token 认证时的 Token 名称；会话认证时为空。
+}
+
+const (
+	AuthMethodSession  = "session"   // 浏览器会话 Cookie 认证。
+	AuthMethodAPIToken = "api_token" // 个人管理 API Token 认证。
+	APITokenActive     = "active"    // Token 可用且未撤销。
+	APITokenRevoked    = "revoked"   // Token 已被持有人撤销。
+	APITokenExpired    = "expired"   // Token 已超过有效期。
+)
+
+// APIToken 是个人管理 REST API 凭证的脱敏管理视图，不包含摘要或完整密钥。
+type APIToken struct {
+	ID         string     `json:"id"`           // API Token UUID。
+	Name       string     `json:"name"`         // 用户设置的 Token 说明名称。
+	Prefix     string     `json:"prefix"`       // 可用于识别 Token 的固定前缀，不含完整密钥。
+	CreatedAt  time.Time  `json:"created_at"`   // 创建时间，按 UTC 返回。
+	ExpiresAt  *time.Time `json:"expires_at"`   // 到期时间；永不过期时为空。
+	LastUsedAt *time.Time `json:"last_used_at"` // 最近一次成功认证时间；从未使用时为空。
+	Status     string     `json:"status"`       // active、revoked 或 expired。
+}
+
+// APITokenMutation 描述创建个人管理 API Token 时允许的字段。
+type APITokenMutation struct {
+	Name          string // 必填的管理名称，最多 80 个 Unicode 字符。
+	ExpiresInDays *int   // 允许 30、90、365 或 nil（永不过期）。
+}
+
+// APITokenSecret 仅在创建成功响应中返回一次完整 API Token。
+type APITokenSecret struct {
+	Token  APIToken `json:"token"`  // 不含完整凭证的管理视图。
+	Secret string   `json:"secret"` // 完整 Bearer Token，仅本次创建响应可见。
 }
 
 type Invite struct {
@@ -155,6 +193,7 @@ const (
 	MCPToolSearchKnowledge    = "search_knowledge"     // 在授权知识库中检索证据。
 	MCPToolReadSource         = "read_source"          // 读取单个当前有效 Chunk 的来源正文。
 	MCPToolReadChunkContext   = "read_chunk_context"   // 读取单个 Chunk 的有限邻接上下文。
+	MCPToolQueryGraph         = "query_graph"          // 查询单库有向关系与权威来源。
 )
 
 var MCPReadOnlyTools = []string{MCPToolListKnowledgeBases, MCPToolSearchKnowledge, MCPToolReadSource, MCPToolReadChunkContext}
@@ -197,7 +236,7 @@ type MCPTokenSecret struct {
 	EndpointURL string   `json:"endpoint_url"` // MCP Streamable HTTP 地址。
 }
 
-// Store defines read operations and the transaction boundary the use cases need.
+// Store 定义身份、Token 与治理用例所需的只读查询及事务边界。
 type Store interface {
 	// ReadKB 在同一个只读快照执行授权和查询；返回回调或数据库错误。
 	ReadKB(ctx context.Context, fn func(KBReader) error) error
@@ -205,10 +244,12 @@ type Store interface {
 	InWrite(ctx context.Context, fn func(Tx) error) error
 	// FindAccount reads the account for a canonical email, or returns ErrNotFound.
 	FindAccount(ctx context.Context, email string) (Account, error)
-	// Session reads the active identity for a digest at the supplied time, or ErrUnauthenticated.
+	// Session 按会话摘要或 API Token 摘要解析当前有效身份及活动空间；过期、撤销或账号停用时返回 ErrUnauthenticated。
 	Session(ctx context.Context, digest []byte, now time.Time) (Identity, error)
-	// EndSession removes the digest; a missing session is already ended.
+	// EndSession 删除浏览器会话摘要；摘要缺失时视为已结束。
 	EndSession(ctx context.Context, digest []byte) error
+	// APITokens 根据持有人 UUID 和当前时间列出 Token 脱敏元数据；不返回密钥摘要。
+	APITokens(ctx context.Context, owner string, at time.Time) ([]APIToken, error)
 	// Invite reads an invitation and its current issuer, space, and account existence by digest.
 	Invite(ctx context.Context, digest []byte) (Invite, error)
 	// ListSpaces returns up to limit spaces above UUID after with a name or UUID matching query.
@@ -231,6 +272,16 @@ type Store interface {
 type Tx interface {
 	PublicationWriter
 	WithdrawalCleanupStore
+	ModelEndpointWriter
+	SpaceModelWriter
+	KBModelSettingsWriter
+	KBEmbeddingSettingsWriter
+	EmbeddingBackfillWriter
+	KBGraphSettingsWriter
+	GraphProjectionWriter
+	MetadataSchemaWriter
+	DocumentMetadataProjectionStore
+	DocumentDeletionStore
 	KBReader
 	DocumentWriter
 	BatchWriter
@@ -242,6 +293,8 @@ type Tx interface {
 	SaveGrant(ctx context.Context, space, kb string, grant KBGrant) error
 	// AuditKB 按空间、库和请求标识记录变更；失败时回滚事务。
 	AuditKB(ctx context.Context, actor, space, kb, requestID, action, target string, changes map[string]any) error
+	// AuditKBResult 记录成功、失败或拒绝的知识库模型调用及脱敏摘要。
+	AuditKBResult(ctx context.Context, actor, space, kb, requestID, action, target, result string, changes map[string]any) error
 	// AuditMCPCall 在确认 Token 状态后记录只读工具执行结果和不含正文的摘要。
 	AuditMCPCall(ctx context.Context, token MCPToken, requestID, tool, kb, result, ip, userAgent string, details map[string]any) error
 	// Bootstrap inserts the trusted first administrator only when no accounts exist.
@@ -250,6 +303,14 @@ type Tx interface {
 	FindAccount(ctx context.Context, email string) (Account, error)
 	// CreateSession persists a digest for the user until expiry; it handles no cookie data.
 	CreateSession(ctx context.Context, user string, digest []byte, expiry time.Time) error
+	// CreateAPIToken 在同一事务内保存 Token 元数据与不可逆摘要。
+	CreateAPIToken(ctx context.Context, token APIToken, owner string, digest []byte) error
+	// RevokeAPIToken 按持有人和 UUID 撤销 Token；不存在或不属于该用户时返回 ErrNotFound。
+	RevokeAPIToken(ctx context.Context, owner, id string, at time.Time) error
+	// RevokeUserAPITokens 在账号停用时撤销其全部活动 API Token。
+	RevokeUserAPITokens(ctx context.Context, owner string, at time.Time) error
+	// AuditAPIToken 在 Token 创建或撤销事务内记录脱敏变更摘要。
+	AuditAPIToken(ctx context.Context, actor, token, requestID, action string, changes map[string]any) error
 	// CreateMCPToken 在 Token 元数据与独立会话摘要之间建立原子绑定。
 	CreateMCPToken(ctx context.Context, token MCPToken, digest []byte) error
 	// UpdateMCPToken 修改 Token 声明范围和展示配置。
@@ -290,6 +351,8 @@ type Tx interface {
 	RevokeOtherSessions(ctx context.Context, user string, keepDigest []byte) error
 	// AuditAccount 记录平台管理员对账号的变更，不包含密码或凭证内容。
 	AuditAccount(ctx context.Context, actor, target, requestID string, changes map[string]any) error
+	// AuditModelEndpoint 在同一事务内记录模型端点目录的脱敏配置变更。
+	AuditModelEndpoint(ctx context.Context, actor, endpoint, requestID, action string, changes map[string]any) error
 	// UpdateSpace 更新空间名称、描述及生命周期状态，并写入更新时间。
 	UpdateSpace(ctx context.Context, space Space) error
 	// HasActiveOwner 检查指定空间是否存在状态有效的唯一 Owner。

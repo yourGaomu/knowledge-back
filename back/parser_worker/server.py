@@ -9,6 +9,7 @@ from engine_registry import MAX_CONCURRENT, MAX_FILE_BYTES, ParseCanceled, Parse
 from parser.v1 import parser_pb2_grpc
 from parser.v1 import parser_pb2 as pb
 from parsers import DEFAULT_REGISTRY
+from pdf_preview import preview_pdf_bytes
 
 
 class ParserService(parser_pb2_grpc.ParserServicer):
@@ -41,6 +42,20 @@ class ParserService(parser_pb2_grpc.ParserServicer):
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "文本必须使用 UTF-8 编码")
         except Exception:
             context.abort(grpc.StatusCode.INTERNAL, "解析引擎异常")
+
+    def PreviewPDF(self, request: pb.PDFPreviewRequest, context: grpc.ServicerContext) -> pb.PDFPreviewResponse:
+        """校验内部凭证，按 PDF 字节和页号查询总页数或生成单页 PNG。"""
+        # 1. 通过与解析请求相同的令牌校验后才能启动渲染。
+        self._authorize(context)
+        # 2. 将取消、原件错误和后端依赖错误映射为脱敏状态。
+        try:
+            return preview_pdf_bytes(request.content, request.page, context.is_active)
+        except ParseCanceled:
+            context.abort(grpc.StatusCode.CANCELLED, "PDF 预览请求已取消")
+        except ParseError:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "PDF 内容或预览预算不符合要求")
+        except Exception:
+            context.abort(grpc.StatusCode.INTERNAL, "PDF 渲染引擎异常")
 
 
 def serve(registry: ParserRegistry = DEFAULT_REGISTRY) -> None:

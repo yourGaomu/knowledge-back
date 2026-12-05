@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"myai-knowledge/internal/governance"
 )
 
 const testIndex = "bm25_chunks_eval_cjk_v1_test"
@@ -85,6 +87,27 @@ func TestBM25SearchScopeAndPublicationRange(t *testing.T) {
 	}
 }
 
+func TestSearchFilterClausesUseNestedTypedMetadataAndTags(t *testing.T) {
+	// 1. 标签使用 keyword terms，元数据条件使用同一 nested 对象内的 key 与类型化值。
+	clauses := searchFilterClauses(governance.SearchFilters{
+		TagsAny:  []string{"财务"},
+		DocTypes: []string{"制度"},
+		Metadata: []governance.SearchMetadataFilter{
+			{Key: "amount", Type: governance.MetadataNumber, Op: "range", GTE: float64(100), LTE: float64(200)},
+		},
+	})
+	encoded, err := json.Marshal(clauses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(encoded)
+	for _, part := range []string{`"tags":["财务"]`, `"metadata_attributes.key":"doc_type"`, `"metadata_attributes.value_keyword":["制度"]`, `"metadata_attributes.key":"amount"`, `"metadata_attributes.value_number":{"gte":100,"lte":200}`} {
+		if !strings.Contains(text, part) {
+			t.Fatalf("过滤子句缺少 %s：%s", part, text)
+		}
+	}
+}
+
 func TestBM25RejectsPartialSearch(t *testing.T) {
 	for _, response := range []string{
 		`{"timed_out":true,"_shards":{"successful":1,"failed":0},"hits":{"hits":[]}}`,
@@ -122,7 +145,7 @@ func TestBM25RefusesUnsafeConfiguration(t *testing.T) {
 func TestBM25PublisherBindsOnlyCompatiblePhysicalMapping(t *testing.T) {
 	// 1. 正式绑定须通过物理 UUID 和 CJK/BM25 严格字段映射双重校验。
 	const index = "bm25_chunks_cjk_v1_test"
-	validMapping := `{"` + index + `":{"mappings":{"dynamic":"strict","properties":{"space_id":{"type":"keyword"},"kb_id":{"type":"keyword"},"version_id":{"type":"keyword"},"text":{"type":"text","analyzer":"cjk","similarity":"BM25"},"chunk_revision":{"type":"integer"},"visible_from":{"type":"long"},"visible_to":{"type":"long"}}}}}`
+	validMapping := `{"` + index + `":{"mappings":{"dynamic":"strict","properties":{"space_id":{"type":"keyword"},"kb_id":{"type":"keyword"},"version_id":{"type":"keyword"},"text":{"type":"text","analyzer":"cjk","similarity":"BM25"},"chunk_revision":{"type":"integer"},"visible_from":{"type":"long"},"visible_to":{"type":"long"},"tags":{"type":"keyword"},"metadata_version":{"type":"integer"},"metadata_schema_version":{"type":"integer"},"metadata_attributes":{"type":"nested","properties":{"key":{"type":"keyword"},"type":{"type":"keyword"},"value_keyword":{"type":"keyword"},"value_number":{"type":"double"},"value_date":{"type":"date","format":"strict_date"},"value_boolean":{"type":"boolean"}}}}}}}`
 	for _, test := range []struct {
 		name    string
 		mapping string

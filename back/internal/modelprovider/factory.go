@@ -48,12 +48,13 @@ type protocolKey struct {
 }
 
 var (
-	ErrConfig   = errors.New("模型适配器配置无效")
-	ErrInput    = errors.New("模型请求参数无效")
-	ErrResponse = errors.New("模型响应格式或结果无效")
-	ErrCall     = errors.New("模型端点调用失败")
-	ErrDenied   = errors.New("模型调用未获授权")
-	ErrLimited  = registry.ErrLimited
+	ErrConfig             = errors.New("模型适配器配置无效")
+	ErrInput              = errors.New("模型请求参数无效")
+	ErrResponse           = errors.New("模型响应格式或结果无效")
+	ErrCall               = errors.New("模型端点调用失败")
+	ErrDenied             = errors.New("模型调用未获授权")
+	ErrLimited            = registry.ErrLimited
+	ErrCredentialRejected = errors.New("模型端点拒绝凭证")
 )
 
 // JSONEndpoint 由通过授权的出站边界提供。实现须绑定端点、凭证与调用权限，限制响应大小，不跟随跳转。
@@ -102,17 +103,31 @@ type Reranked struct {
 
 // Fact 是待审查的图谱抽取事实，证据必须在一个源切片内定位。
 type Fact struct {
-	Subject   string // 关系起点实体。
-	Predicate string // 关系类别或关系名称。
-	Object    string // 关系终点实体。
-	Evidence  string // 可在输入原文逐字找到的证据。
-	StartRune int    // 零基 Unicode 起始偏移，包含此位置。
-	EndRune   int    // Unicode 结束偏移，不含此位置。
+	Subject        string   // 关系起点实体。
+	Predicate      string   // 关系类别或关系名称。
+	Object         string   // 关系终点实体。
+	SubjectAliases []string // 同一证据中明确出现的起点实体简称或别名。
+	ObjectAliases  []string // 同一证据中明确出现的终点实体简称或别名。
+	Evidence       string   // 可在输入原文逐字找到的证据。
+	StartRune      int      // 零基 Unicode 起始偏移，包含此位置。
+	EndRune        int      // Unicode 结束偏移，不含此位置。
 }
 
 type GraphExtractor interface {
-	// Extract 从单个授权来源切片提取有原文证据的事实；不写业务库或 Neo4j。
-	Extract(context.Context, string) ([]Fact, error)
+	// Extract 接收已授权切片原文，返回核实的事实及可选供应商用量。事实校验失败时仍可返回用量。
+	Extract(context.Context, string) (GraphExtraction, error)
+}
+
+// TokenUsage 表示供应商明确报告且字段一致的 Token 用量。
+type TokenUsage struct {
+	Input  int64 // 输入 Token 数。
+	Output int64 // 输出 Token 数。
+}
+
+// GraphExtraction 是单次图谱模型调用的有界结果。
+type GraphExtraction struct {
+	Facts []Fact      // 原文验证通过的事实，失败时为空。
+	Usage *TokenUsage // 可选供应商用量，未返回或无效时为空。
 }
 
 // Factories 分别装配能力，避免通过错误的协议构造其他能力或回退到默认供应商。
@@ -143,12 +158,11 @@ func NewFactories() (f Factories, err error) {
 	if f.Vision, err = registry.New(register(&f, Vision, OpenAIMultimodalChat, ChatOperation, newVision)); err != nil {
 		return Factories{}, err
 	}
-	if f.Graph, err = registry.New(register(&f, Graph, OpenAIChat, ChatOperation, func(ctx context.Context, cfg Config) (GraphExtractor, error) {
-		provider, err := f.Chat.Build(ctx, OpenAIChat, cfg)
-		if err != nil {
-			return nil, err
+	if f.Graph, err = registry.New(register(&f, Graph, OpenAIChat, ChatOperation, func(_ context.Context, cfg Config) (GraphExtractor, error) {
+		if !validModel(cfg) || cfg.Dimensions != 0 {
+			return nil, ErrConfig
 		}
-		return chatExtractor{chat: provider}, nil
+		return chatExtractor{chat: chatAdapter{cfg: cfg}}, nil
 	})); err != nil {
 		return Factories{}, err
 	}
@@ -194,6 +208,8 @@ func safeCallError(err error) error {
 		return ErrDenied
 	case errors.Is(err, ErrLimited):
 		return ErrLimited
+	case errors.Is(err, ErrCredentialRejected):
+		return ErrCredentialRejected
 	default:
 		return ErrCall
 	}

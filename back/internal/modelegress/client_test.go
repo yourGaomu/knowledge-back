@@ -35,11 +35,11 @@ func TestEndpointReauthorizesPinsAddressAndDoesNotFollowRedirects(t *testing.T) 
 		t.Fatal(err)
 	}
 	// 1. TLS 仍验证原始证书主机名；仅测试拨号器把获准内网 IP 映射到本地服务。
-	allowed, checks := true, 0
+	allowed, checks, revokeOnCheck := true, 0, 0
 	e, err := New(Config{BaseURL: s.URL + "/v1", Operation: "rerank", InternalNets: []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")},
 		Authorize: func(context.Context) (string, error) {
 			checks++
-			if !allowed {
+			if !allowed || checks == revokeOnCheck {
 				return "", errors.New("数据已撤权")
 			}
 			return "synthetic-key", nil
@@ -92,8 +92,14 @@ func TestEndpointReauthorizesPinsAddressAndDoesNotFollowRedirects(t *testing.T) 
 	if err := e.PostJSON(t.Context(), "rerank", struct{}{}, &out); err != nil || !out["ok"] {
 		t.Fatalf("合法端点无法取得 JSON：%v / %v", out, err)
 	}
-	if err := e.PostJSON(t.Context(), "rerank", struct{}{}, &out); !errors.Is(err, ErrRemote) || redirectCount.Load() != 0 || dials.Load() != 2 || checks != 4 {
+	if err := e.PostJSON(t.Context(), "rerank", struct{}{}, &out); !errors.Is(err, ErrRemote) || redirectCount.Load() != 0 || dials.Load() != 2 || checks != 6 {
 		t.Fatalf("发生了跟随跳转、缓存授权或额外拨号：%v", err)
+	}
+	// 3. 等待 TLS 握手期间撤权时，远端不得收到 HTTP 请求或凭证头。
+	revokeOnCheck = 8
+	if err := e.PostJSON(t.Context(), "rerank", struct{}{}, &out); !errors.Is(err, ErrDenied) ||
+		dials.Load() != 3 || requestCount.Load() != 2 {
+		t.Fatalf("模型请求未在 TLS 握手结束后复核授权：%v", err)
 	}
 }
 

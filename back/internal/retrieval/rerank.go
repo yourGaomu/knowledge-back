@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/modelprovider"
@@ -39,6 +40,7 @@ type RerankConfig struct {
 	Provider modelprovider.RerankProvider // 选定的 Provider；未配置时为空，不查找其他供应商。
 	Timeout  time.Duration                // 单次外发超时，范围 (0, 15s]；未配置时必须为零。
 	Window   int                          // 最多允许外发的候选条数，1–64；未配置时必须为零。
+	MaxChars int                          // 每条候选字符上限；0 表示已由上游限定。
 }
 
 type RankedMatch struct {
@@ -82,12 +84,56 @@ type rerankStrategy struct {
 	monitor *registry.Monitor // 记录重排应用及回退原因。
 }
 
+// SearchRerankEngine 使用现有重排工厂，为检索用例接入每次请求的授权模型及预算。
+type SearchRerankEngine struct {
+	registry *registry.Registry[RerankConfig, RerankStrategy] // 所有请求共用的策略注册与计数。
+}
+
+// NewSearchRerankEngine 无入参，返回不持有任何空间凭证的重排执行器。
+func NewSearchRerankEngine() (*SearchRerankEngine, error) {
+	reg, err := NewRerankRegistry()
+	if err != nil {
+		return nil, err
+	}
+	return &SearchRerankEngine{registry: reg}, nil
+}
+
+// Rank 接收已批准模型、候选和校验回调，输出只包含原命中及可选重排分。
+func (e *SearchRerankEngine) Rank(ctx context.Context, cfg governance.SearchRerankConfig, query string, matches []governance.SearchMatch, limit int, recheck governance.SearchRecheck) (governance.SearchRerankResult, error) {
+	// 1. 复用已实现的供应商故障降级、排序和前后复核策略。
+	strategy, err := e.registry.Build(ctx, RerankBoundModel, RerankConfig{Provider: cfg.Provider, Timeout: cfg.Timeout,
+		Window: cfg.Window, MaxChars: cfg.MaxChars})
+	if err != nil {
+		return governance.SearchRerankResult{}, err
+	}
+	result, err := strategy.Rank(ctx, query, matches, limit, Recheck(recheck))
+	if err != nil {
+		return governance.SearchRerankResult{}, err
+	}
+	status := governance.SearchRerankFailed
+	switch result.Status {
+	case RerankApplied:
+		status = governance.SearchRerankApplied
+	case RerankNotConfigured:
+		status = governance.SearchRerankNotConfigured
+	case RerankDisabled, RerankNoCandidates:
+		status = governance.SearchRerankSkipped
+	}
+	out := governance.SearchRerankResult{Status: status, Matches: make([]governance.SearchMatch, 0, len(result.Matches))}
+	for _, item := range result.Matches {
+		match := item.Match
+		match.RerankScore = item.Score
+		out.Matches = append(out.Matches, match)
+	}
+	return out, nil
+}
+
 func buildRerank(_ context.Context, cfg RerankConfig, monitor *registry.Monitor) (RerankStrategy, error) {
 	if cfg.Provider == nil {
-		if cfg.Window != 0 || cfg.Timeout != 0 {
+		if cfg.Window != 0 || cfg.Timeout != 0 || cfg.MaxChars != 0 {
 			return nil, errRerankConfig
 		}
-	} else if cfg.Window < 1 || cfg.Window > maxRerankWindow || cfg.Timeout <= 0 || cfg.Timeout > 15*time.Second {
+	} else if cfg.Window < 1 || cfg.Window > maxRerankWindow || cfg.Timeout <= 0 || cfg.Timeout > 15*time.Second || cfg.MaxChars < 0 || cfg.MaxChars > 1200 {
 		return nil, errRerankConfig
 	}
 	return rerankStrategy{cfg: cfg, monitor: monitor}, nil
@@ -145,9 +191,23 @@ func rankOutcome(status RerankStatus, err error) registry.Outcome {
 func (s rerankStrategy) rankBound(ctx context.Context, query string, fused []governance.SearchMatch, limit int, recheck Recheck) (RerankResult, error) {
 	// 1. 按前缀准备外发正文；复核全部待发送候选，而不只复核最终返回的条目。
 	window := min(s.cfg.Window, len(fused))
+	maxChars := s.cfg.MaxChars
+	if maxChars > 0 {
+		maxChars = min(maxChars, modelprovider.MaxBatchTextBytes/(window*utf8.UTFMax))
+	}
 	texts := make([]string, window)
 	for i, hit := range fused[:window] {
 		texts[i] = hit.Passage.Text
+		if maxChars > 0 {
+			n := 0
+			for offset := range texts[i] {
+				if n == maxChars {
+					texts[i] = texts[i][:offset]
+					break
+				}
+				n++
+			}
+		}
 	}
 	if err := recheck(ctx, fused[:window]); err != nil {
 		return RerankResult{}, err

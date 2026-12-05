@@ -17,17 +17,16 @@ var (
 const MaxImportURLLength = 2048
 
 type URLImportRequest struct {
-	URL   string   // 必填。公开 HTTP/HTTPS 地址，查询参数仅用于抓取。
-	Title string   // 可选。文档标题，留空时从网页或文件名推导。
-	Tags  []string // 可选。与原件上传规则相同的文档标签。
-	Key   string   // 可选。调用方生成的幂等 UUID。
+	URL      string         // 必填。公开 HTTP/HTTPS 地址，查询参数仅用于抓取。
+	Title    string         // 可选。文档标题，留空时从网页或文件名推导。
+	Tags     []string       // 可选。与原件上传规则相同的文档标签。
+	Builtin  map[string]any // 可选内置元数据；由正式入库链路按文档事实校验。
+	Metadata map[string]any // 可选自定义元数据；按知识库 Schema 校验。
+	Key      string         // 可选。调用方生成的幂等 UUID。
 }
 
-type URLImportSource struct {
-	URL         string // 不含查询参数和片段的展示地址。
-	Key         string // 可选。按创建人和知识库隔离的操作 UUID。
-	Fingerprint string // 操作参数的 SHA-256 摘要，用于识别同键不同请求。
-}
+// URLImportSource 保留 URL 导入用的类型名称，并共享正式文档来源登记结构。
+type URLImportSource = DocumentImportSource
 
 type URLFetchedContent struct {
 	Filename string // 支持解析的原件文件名，网页使用 Markdown 后缀。
@@ -59,9 +58,9 @@ func (s *DocumentService) ImportURL(ctx context.Context, secret string, scope Do
 	if err := applyKBMutation(&meta, KBMutation{Tags: &in.Tags}); err != nil {
 		return Document{}, DocumentVersion{}, err
 	}
-	source := URLImportSource{Key: in.Key}
+	source := URLImportSource{Type: "url", Key: in.Key}
 	if in.Key != "" {
-		source.Fingerprint = batchFingerprint([]any{in.URL, in.Title, meta.Tags})
+		source.Fingerprint = batchFingerprint([]any{in.URL, in.Title, meta.Tags, in.Builtin, in.Metadata})
 	}
 	var prior Document
 	var version DocumentVersion
@@ -90,7 +89,7 @@ func (s *DocumentService) ImportURL(ctx context.Context, secret string, scope Do
 	}
 	source.URL = content.Source
 	return s.upload(ctx, secret, scope, request, DocumentUpload{
-		Filename: content.Filename, Title: in.Title, Tags: meta.Tags, Data: content.Data,
+		Filename: content.Filename, Title: in.Title, Tags: meta.Tags, Builtin: in.Builtin, Metadata: in.Metadata, Data: content.Data,
 	}, &source)
 }
 

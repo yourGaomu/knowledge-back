@@ -15,13 +15,23 @@ import (
 	"myai-knowledge/internal/ingest"
 )
 
-const documentCols = `d.id,d.title,d.tags,d.created_by,du.display_name,d.created_at,d.updated_at,d.withdrawn_at,COALESCE(d.withdrawn_by::text,'') AS withdrawn_by,COALESCE(wu.display_name,'') AS withdrawer,d.withdrawal_reason,COALESCE(cv.id::text,'') AS current_id,COALESCE(rp.status,'') AS restore_state,COALESCE(d.restore_attempt_id::text,'') AS restore_id,COALESCE(d.source_url,'') AS source_url`
+const documentCols = `d.id,d.title,d.tags,d.created_by,du.display_name,d.created_at,d.updated_at,d.withdrawn_at,COALESCE(d.withdrawn_by::text,'') AS withdrawn_by,COALESCE(wu.display_name,'') AS withdrawer,d.withdrawal_reason,COALESCE(cv.id::text,'') AS current_id,COALESCE(rp.status,'') AS restore_state,COALESCE(d.restore_attempt_id::text,'') AS restore_id,d.source_type,COALESCE(d.source_url,'') AS source_url,d.builtin_metadata,d.metadata_values,d.metadata_version,d.metadata_sync`
 const publishingExpr = `COALESCE(p.seq IS NOT NULL AND p.status='pending',false)`
 const publishStateExpr = `CASE WHEN d.withdrawn_at IS NOT NULL THEN 'withdrawn' WHEN cv.id IS NOT NULL THEN 'published' WHEN ` + publishingExpr + ` THEN 'publishing' ELSE 'pending' END`
+
+// graphStateExpr 从当前抽取设置、版本可见性和任务账本计算状态，避免从 Neo4j 推断任务成功。
+const graphStateExpr = `CASE
+    WHEN v.published_seq IS NULL OR v.superseded_seq IS NOT NULL OR d.withdrawn_at IS NOT NULL
+      OR NOT EXISTS (SELECT 1 FROM knowledge_kb_graph_settings gs WHERE (gs.space_id,gs.kb_id)=(v.space_id,v.kb_id) AND gs.enabled) THEN 'disabled'
+    WHEN EXISTS (SELECT 1 FROM knowledge_graph_projections gp WHERE gp.version_id=v.id AND gp.failure_code='budget_exhausted') THEN 'budget_exceeded'
+    WHEN EXISTS (SELECT 1 FROM knowledge_graph_projections gp WHERE gp.version_id=v.id AND gp.failure_code NOT IN ('','source_changed')) THEN 'failed'
+    WHEN EXISTS (SELECT 1 FROM knowledge_graph_projections gp WHERE gp.version_id=v.id AND (gp.lease_until>now() OR gp.acknowledged_ordinal>0)) THEN 'running'
+    WHEN EXISTS (SELECT 1 FROM knowledge_graph_projections gp WHERE gp.version_id=v.id) THEN 'pending'
+    ELSE 'ready' END`
 const formalVersionCols = `v.id,v.space_id,v.kb_id,v.document_id,v.number,v.filename,v.sha256,v.size_bytes,v.status,v.attempt,v.chunk_count,v.error_code,v.created_by,vu.display_name,v.created_at,
     COALESCE(v.published_seq,0) AS published_seq,COALESCE(v.superseded_seq,0) AS superseded_seq,d.withdrawn_at IS NOT NULL AS withdrawn,` + publishingExpr + ` AS publishing,p.published_at,p.attempt_id IS NOT NULL AS has_publication,COALESCE(v.original_version_id::text,'') AS original_id,
     (SELECT count(*) FROM knowledge_document_chunks mc WHERE mc.version_id=v.id AND mc.edited_body IS NOT NULL) AS edited_chunks,
-    (SELECT count(*) FROM knowledge_document_chunks mc WHERE mc.version_id=v.id AND mc.disabled_code IS NOT NULL) AS disabled_chunks`
+    (SELECT count(*) FROM knowledge_document_chunks mc WHERE mc.version_id=v.id AND mc.disabled_code IS NOT NULL) AS disabled_chunks,` + graphStateExpr + ` AS graph_state`
 const publicationJoin = ` LEFT JOIN knowledge_document_attempts pa ON pa.version_id=v.id AND pa.number=v.attempt
     LEFT JOIN knowledge_publications p ON p.attempt_id=pa.id `
 const latestJoin = ` FROM knowledge_documents d JOIN knowledge_accounts du ON du.id=d.created_by
@@ -31,20 +41,21 @@ const latestJoin = ` FROM knowledge_documents d JOIN knowledge_accounts du ON du
     JOIN LATERAL (SELECT * FROM knowledge_document_versions vv WHERE vv.document_id=d.id ORDER BY vv.number DESC LIMIT 1) v ON true
     JOIN knowledge_accounts vu ON vu.id=v.created_by ` + publicationJoin
 const documentSearchJoin = ` JOIN knowledge_bases sk ON (sk.space_id,sk.id)=(d.space_id,d.kb_id) `
-const documentSearchTarget = `CASE WHEN sk.status='active' AND sk.bm25 AND d.withdrawn_at IS NULL
+const documentSearchTarget = `CASE WHEN sk.status='active' AND sk.bm25 AND d.withdrawn_at IS NULL AND d.deleted_at IS NULL
     AND cv.published_seq<=sk.published_seq THEN COALESCE(sk.publication_target,'') ELSE '' END AS search_target`
 
 func versionCols(v *governance.DocumentVersion) []any {
-	return []any{&v.ID, &v.Scope.Space, &v.Scope.KB, &v.DocumentID, &v.Number, &v.Filename, &v.SHA256, &v.Size, &v.Status, &v.Attempt, &v.ChunkCount, &v.ErrorCode, &v.Creator.ID, &v.Creator.DisplayName, &v.CreatedAt, &v.PublishedSeq, &v.SupersededSeq, &v.Withdrawn, &v.Publishing, &v.PublishedAt, &v.HasPublication, &v.OriginalID, &v.Manual.Edited, &v.Manual.Disabled}
+	return []any{&v.ID, &v.Scope.Space, &v.Scope.KB, &v.DocumentID, &v.Number, &v.Filename, &v.SHA256, &v.Size, &v.Status, &v.Attempt, &v.ChunkCount, &v.ErrorCode, &v.Creator.ID, &v.Creator.DisplayName, &v.CreatedAt, &v.PublishedSeq, &v.SupersededSeq, &v.Withdrawn, &v.Publishing, &v.PublishedAt, &v.HasPublication, &v.OriginalID, &v.Manual.Edited, &v.Manual.Disabled, &v.GraphStatus}
 }
 
 func scanDocument(row scanner, scope governance.DocumentScope) (governance.Document, error) {
 	d := governance.Document{Scope: scope}
 	var tags []byte
+	var builtinMetadata, metadata []byte
 	var at *time.Time
 	var withdrawal governance.DocumentWithdrawal
 	var current string
-	cols := []any{&d.ID, &d.Title, &tags, &d.Creator.ID, &d.Creator.DisplayName, &d.CreatedAt, &d.UpdatedAt, &at, &withdrawal.By.ID, &withdrawal.By.DisplayName, &withdrawal.Reason, &current, &d.RestoreState, &d.RestoreID, &d.SourceURL}
+	cols := []any{&d.ID, &d.Title, &tags, &d.Creator.ID, &d.Creator.DisplayName, &d.CreatedAt, &d.UpdatedAt, &at, &withdrawal.By.ID, &withdrawal.By.DisplayName, &withdrawal.Reason, &current, &d.RestoreState, &d.RestoreID, &d.SourceType, &d.SourceURL, &builtinMetadata, &metadata, &d.MetadataVersion, &d.MetadataSync}
 	if err := row.Scan(append(append(cols, versionCols(&d.Latest)...), &d.SearchTarget)...); err != nil {
 		return d, notFound(err)
 	}
@@ -55,7 +66,34 @@ func scanDocument(row scanner, scope governance.DocumentScope) (governance.Docum
 	if current != "" {
 		d.Current = &governance.DocumentVersion{ID: current}
 	}
-	return d, json.Unmarshal(tags, &d.Tags)
+	if err := json.Unmarshal(tags, &d.Tags); err != nil {
+		return d, err
+	}
+	if err := json.Unmarshal(builtinMetadata, &d.BuiltinMetadata); err != nil {
+		return d, err
+	}
+	if d.BuiltinMetadata == nil {
+		d.BuiltinMetadata = map[string]any{}
+	}
+	if err := json.Unmarshal(metadata, &d.Metadata); err != nil {
+		return d, err
+	}
+	if d.Metadata == nil {
+		d.Metadata = map[string]any{}
+	}
+	if d.MetadataVersion < 1 {
+		d.MetadataVersion = 1
+	}
+	if d.MetadataSync == "" {
+		d.MetadataSync = "synced"
+	}
+	source := d.SourceType
+	if source == "" {
+		source = "upload"
+	}
+	d.BuiltinMetadata["source"] = source
+	d.BuiltinMetadata["created_date"] = d.CreatedAt.UTC().Format("2006-01-02")
+	return d, nil
 }
 
 // DocumentStats 按当前成员可读的库统计最新版本与已准备的切片。
@@ -64,7 +102,7 @@ func (t txStore) DocumentStats(ctx context.Context, space, kb, user string) (s g
 	    count(*) FILTER (WHERE v.status='failed'),COALESCE(sum(v.chunk_count),0),COALESCE(sum(v.size_bytes),0)`+latestJoin+`
 	    JOIN knowledge_bases k ON (k.space_id,k.id)=(d.space_id,d.kb_id)
 	    LEFT JOIN knowledge_base_grants g ON (g.space_id,g.kb_id,g.user_id)=(d.space_id,d.kb_id,?::uuid)
-	    WHERE d.space_id=? AND (NULLIF(?,'') IS NULL OR d.kb_id=NULLIF(?,'')::uuid)
+	    WHERE d.deleted_at IS NULL AND d.space_id=? AND (NULLIF(?,'') IS NULL OR d.kb_id=NULLIF(?,'')::uuid)
 	      AND k.status<>'deleting' AND (k.visibility='space_members' OR g.content_access)`, user, space, kb, kb).Row().
 		Scan(&s.Count, &s.Published, &s.Withdrawn, &s.Processing, &s.Failed, &s.Chunks, &s.Bytes)
 	return
@@ -72,14 +110,12 @@ func (t txStore) DocumentStats(ctx context.Context, space, kb, user string) (s g
 
 // Documents 返回指定范围与筛选条件的分页，多取一条供调用方判断是否存在下一页。
 func (t txStore) Documents(ctx context.Context, s governance.DocumentScope, f governance.DocumentFilter) ([]governance.Document, error) {
-	// 1. 发布筛选按生效版本判断；图谱仍未接通。
-	if !matches(f.Graph, "disabled") {
-		return []governance.Document{}, nil
-	}
+	// 1. 发布筛选按生效版本，图谱筛选与列表使用同一最新版本状态。
 	where := `d.space_id=? AND d.kb_id=? AND strpos(lower(d.title),lower(?))>0`
+	where += ` AND d.deleted_at IS NULL`
 	args := []any{s.Space, s.KB, f.Query}
 	if len(f.Source) > 0 {
-		where += ` AND (CASE WHEN d.source_url IS NULL THEN 'upload' ELSE 'url' END) IN ?`
+		where += ` AND d.source_type IN ?`
 		args = append(args, f.Source)
 	}
 	if f.Withdrawn {
@@ -93,6 +129,10 @@ func (t txStore) Documents(ctx context.Context, s governance.DocumentScope, f go
 		where += ` AND v.status IN ?`
 		args = append(args, f.Processing)
 	}
+	if len(f.Graph) > 0 {
+		where += " AND (" + graphStateExpr + ") IN ?"
+		args = append(args, f.Graph)
+	}
 	if len(f.Format) > 0 {
 		where += ` AND lower(regexp_replace(v.filename,'^.*\.', '')) IN ?`
 		args = append(args, f.Format)
@@ -104,6 +144,50 @@ func (t txStore) Documents(ctx context.Context, s governance.DocumentScope, f go
 		}
 		where += ` AND d.tags @> ?::jsonb`
 		args = append(args, string(b))
+	}
+	// 1. 类型、字段键和运算符已由领域服务按 Schema 校验；SQL 仍将字段值作为参数绑定。
+	for _, filter := range f.Metadata {
+		column := "d.metadata_values"
+		if filter.Key == "doc_type" || filter.Key == "source" || filter.Key == "created_date" || filter.Key == "effective_date" {
+			column = "d.builtin_metadata"
+		}
+		switch filter.Op {
+		case "exists":
+			where += " AND jsonb_exists(" + column + ", ?)"
+			args = append(args, filter.Key)
+		case "eq":
+			encoded, err := json.Marshal(map[string]any{filter.Key: filter.Value})
+			if err != nil {
+				return nil, err
+			}
+			where += " AND " + column + " @> ?::jsonb"
+			args = append(args, string(encoded))
+		case "in":
+			values := filter.Value.([]any)
+			parts := make([]string, 0, len(values))
+			for _, value := range values {
+				encoded, err := json.Marshal(map[string]any{filter.Key: value})
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, column+" @> ?::jsonb")
+				args = append(args, string(encoded))
+			}
+			where += " AND (" + strings.Join(parts, " OR ") + ")"
+		case "range":
+			valueExpr := column + "->>?"
+			if filter.Type == governance.MetadataNumber {
+				valueExpr = "(" + valueExpr + ")::numeric"
+			}
+			if filter.GTE != nil {
+				where += " AND " + valueExpr + " >= ?"
+				args = append(args, filter.Key, filter.GTE)
+			}
+			if filter.LTE != nil {
+				where += " AND " + valueExpr + " <= ?"
+				args = append(args, filter.Key, filter.LTE)
+			}
+		}
 	}
 	key, dir := "d.updated_at", "DESC"
 	if strings.HasPrefix(f.Sort, "title") {
@@ -152,21 +236,9 @@ func (s documentPageScanner) Scan(fields ...any) error {
 	return s.scanner.Scan(append(fields, &id, &n)...)
 }
 
-func matches(wanted []string, value string) bool {
-	if len(wanted) == 0 {
-		return true
-	}
-	for _, s := range wanted {
-		if s == value {
-			return true
-		}
-	}
-	return false
-}
-
 // Document 按完整空间和库作用域读取文档与最新版本。
 func (t txStore) Document(ctx context.Context, s governance.DocumentScope, id string) (governance.Document, error) {
-	d, err := scanDocument(t.db.WithContext(ctx).Raw(`SELECT `+documentCols+`,`+formalVersionCols+`,`+documentSearchTarget+latestJoin+documentSearchJoin+`WHERE d.space_id=? AND d.kb_id=? AND d.id=?`, s.Space, s.KB, id).Row(), s)
+	d, err := scanDocument(t.db.WithContext(ctx).Raw(`SELECT `+documentCols+`,`+formalVersionCols+`,`+documentSearchTarget+latestJoin+documentSearchJoin+`WHERE d.space_id=? AND d.kb_id=? AND d.id=? AND d.deleted_at IS NULL`, s.Space, s.KB, id).Row(), s)
 	if err != nil {
 		return d, err
 	}
@@ -180,7 +252,7 @@ func (t txStore) FindURLImport(ctx context.Context, s governance.DocumentScope, 
 	var id, versionID, fingerprint string
 	err := t.db.WithContext(ctx).Raw(`SELECT d.id,v.id,d.url_import_fingerprint FROM knowledge_documents d
 	    JOIN knowledge_document_versions v ON v.document_id=d.id AND v.number=1
-	    WHERE d.space_id=? AND d.kb_id=? AND d.created_by=? AND d.url_import_key=?`, s.Space, s.KB, actorID, key).Row().Scan(&id, &versionID, &fingerprint)
+	    WHERE d.space_id=? AND d.kb_id=? AND d.created_by=? AND d.url_import_key=? AND d.deleted_at IS NULL`, s.Space, s.KB, actorID, key).Row().Scan(&id, &versionID, &fingerprint)
 	if err != nil {
 		return governance.Document{}, governance.DocumentVersion{}, "", notFound(err)
 	}
@@ -195,7 +267,27 @@ func (t txStore) FindURLImport(ctx context.Context, s governance.DocumentScope, 
 	return d, v, fingerprint, err
 }
 
-const versionReadJoin = ` JOIN knowledge_accounts vu ON vu.id=v.created_by JOIN knowledge_documents d ON d.id=v.document_id ` + publicationJoin
+// FindTextImport 读取同库、同创建人的文本幂等记录及首版内容摘要。
+func (t txStore) FindTextImport(ctx context.Context, s governance.DocumentScope, actorID, key string) (governance.Document, governance.DocumentVersion, string, error) {
+	var id, versionID, fingerprint string
+	err := t.db.WithContext(ctx).Raw(`SELECT d.id,v.id,d.text_import_fingerprint FROM knowledge_documents d
+	    JOIN knowledge_document_versions v ON v.document_id=d.id AND v.number=1
+	    WHERE d.space_id=? AND d.kb_id=? AND d.created_by=? AND d.text_import_key=? AND d.deleted_at IS NULL`, s.Space, s.KB, actorID, key).Row().Scan(&id, &versionID, &fingerprint)
+	if err != nil {
+		return governance.Document{}, governance.DocumentVersion{}, "", notFound(err)
+	}
+	d, err := t.Document(ctx, s, id)
+	if err != nil {
+		return d, governance.DocumentVersion{}, "", err
+	}
+	if d.Latest.ID == versionID {
+		return d, d.Latest, fingerprint, nil
+	}
+	v, err := t.DocumentVersion(ctx, s, versionID)
+	return d, v, fingerprint, err
+}
+
+const versionReadJoin = ` JOIN knowledge_accounts vu ON vu.id=v.created_by JOIN knowledge_documents d ON d.id=v.document_id AND d.deleted_at IS NULL ` + publicationJoin
 
 // loadCurrentVersions 在同一快照批量装配与最新版本不同的生效版本。
 func (t txStore) loadCurrentVersions(ctx context.Context, s governance.DocumentScope, items []governance.Document) error {
@@ -348,24 +440,157 @@ func versionHashReleased(db *gorm.DB, v governance.DocumentVersion) (bool, error
 }
 
 // InsertDocument 在同一个治理写事务登记新文档及排队尝试；重复文件返回已有文档 ID。
-func (t txStore) InsertDocument(ctx context.Context, d governance.Document, a governance.DocumentAttempt, source *governance.URLImportSource) error {
+func (t txStore) InsertDocument(ctx context.Context, d governance.Document, a governance.DocumentAttempt, source *governance.DocumentImportSource) error {
 	db := t.db.WithContext(ctx)
 	tags, err := json.Marshal(d.Tags)
 	if err != nil {
 		return err
 	}
+	builtin, err := json.Marshal(d.BuiltinMetadata)
+	if err != nil {
+		return err
+	}
+	metadata, err := json.Marshal(d.Metadata)
+	if err != nil {
+		return err
+	}
+	metadataSync := d.MetadataSync
+	if metadataSync == "" {
+		metadataSync = "synced"
+	}
 	// 1. 批次可以在重复后继续写跳过项；回滚到保存点，避免提交没有版本的文档。
 	return db.Transaction(func(savepoint *gorm.DB) error {
-		var key, fingerprint string
-		if source != nil {
-			key, fingerprint = source.Key, source.Fingerprint
+		sourceType := d.SourceType
+		if sourceType == "" {
+			sourceType = "upload"
 		}
-		if err := savepoint.Exec(`INSERT INTO knowledge_documents(id,space_id,kb_id,title,tags,created_by,created_at,updated_at,source_url,url_import_key,url_import_fingerprint)
-		    VALUES(?,?,?,?,?::jsonb,?,?,?,NULLIF(?,''),NULLIF(?,'')::uuid,NULLIF(?,''))`, d.ID, d.Scope.Space, d.Scope.KB, d.Title, string(tags), d.Creator.ID, d.CreatedAt, d.UpdatedAt, d.SourceURL, key, fingerprint).Error; err != nil {
+		var url, urlKey, urlFingerprint, textKey, textFingerprint string
+		if source != nil {
+			if sourceType != source.Type {
+				return governance.ErrValidation
+			}
+			switch source.Type {
+			case "url":
+				if source.URL == "" {
+					return governance.ErrValidation
+				}
+				url, urlKey, urlFingerprint = source.URL, source.Key, source.Fingerprint
+			case "text":
+				if source.URL != "" {
+					return governance.ErrValidation
+				}
+				if source.Key != "" {
+					textKey, textFingerprint = source.Key, source.Fingerprint
+				}
+			default:
+				return governance.ErrValidation
+			}
+		}
+		if err := savepoint.Exec(`INSERT INTO knowledge_documents(id,space_id,kb_id,title,tags,builtin_metadata,metadata_values,metadata_version,metadata_sync,created_by,created_at,updated_at,source_type,source_url,url_import_key,url_import_fingerprint,text_import_key,text_import_fingerprint)
+		    VALUES(?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,'')::uuid,NULLIF(?,''),NULLIF(?,'')::uuid,NULLIF(?,''))`,
+			d.ID, d.Scope.Space, d.Scope.KB, d.Title, string(tags), string(builtin), string(metadata), max(1, d.MetadataVersion), metadataSync,
+			d.Creator.ID, d.CreatedAt, d.UpdatedAt, sourceType, url, urlKey, urlFingerprint, textKey, textFingerprint).Error; err != nil {
 			return err
 		}
 		return (txStore{savepoint}).InsertVersion(ctx, d.Latest, a)
 	})
+}
+
+// SaveDocumentMetadata 在 expected_version 匹配时原子更新文档资料及权威 JSON 对象。
+func (t txStore) SaveDocumentMetadata(ctx context.Context, scope governance.DocumentScope, id string, expectedVersion int, title string, tags []string, builtin, metadata map[string]any, at time.Time) error {
+	// 1. 只持久化领域层已校验的 JSON 对象；日志和审计不接收字段值。
+	tagsJSON, err := json.Marshal(tags)
+	if err != nil {
+		return err
+	}
+	builtinJSON, err := json.Marshal(builtin)
+	if err != nil {
+		return err
+	}
+	metadataJSON, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	// 2. 版本比较与字段更新在同一 SQL 语句执行，避免并发 PATCH 丢失更新。
+	result := t.db.WithContext(ctx).Exec(`UPDATE knowledge_documents
+	    SET title=?,tags=?::jsonb,builtin_metadata=?::jsonb,metadata_values=?::jsonb,
+	        metadata_version=metadata_version+1,metadata_sync='synced',updated_at=?
+	    WHERE space_id=? AND kb_id=? AND id=? AND metadata_version=?`, title, string(tagsJSON), string(builtinJSON), string(metadataJSON), at,
+		scope.Space, scope.KB, id, expectedVersion)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return governance.ErrDocumentMetadataStale
+	}
+	return nil
+}
+
+// ScheduleDocumentMetadataProjection 登记当前生效文档的最新元数据索引投影。
+func (t txStore) ScheduleDocumentMetadataProjection(ctx context.Context, document governance.Document, kb governance.KnowledgeBase, requestID string, at time.Time) error {
+	// 1. 尚无生效版本或当前库未绑定 BM25 物理目标时，不建立无法执行的投影任务。
+	if document.Current == nil || document.Current.PublishedSeq < 1 || document.Withdrawal != nil || kb.Status != governance.Active ||
+		!kb.Channels.BM25 || kb.PublicationTarget == "" {
+		if err := t.db.WithContext(ctx).Exec(`DELETE FROM knowledge_document_metadata_projections WHERE document_id=?`, document.ID).Error; err != nil {
+			return err
+		}
+		return t.db.WithContext(ctx).Exec(`UPDATE knowledge_documents SET metadata_sync='synced' WHERE space_id=? AND kb_id=? AND id=? AND metadata_version=?`,
+			document.Scope.Space, document.Scope.KB, document.ID, document.MetadataVersion).Error
+	}
+	schema, err := t.MetadataSchema(ctx, document.Scope.Space, document.Scope.KB)
+	if err != nil {
+		return err
+	}
+	// 2. 与发布及切片修订共用全局写代次；新版本任务覆盖同文档旧任务并从首批重新收敛。
+	epoch, err := t.NextProjectionEpoch(ctx)
+	if err != nil {
+		return err
+	}
+	attemptID := uuid.NewString()
+	vectorTarget, profileHash := "", ""
+	if kb.Channels.Vector {
+		vectorTarget, profileHash = kb.VectorTarget, kb.VectorProfileHash
+		if vectorTarget == "" || profileHash == "" {
+			return governance.ErrVectorUnavailable
+		}
+	}
+	if err := t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_document_metadata_projections(
+	    document_id,attempt_id,target,vector_target,vector_profile_hash,version_id,epoch,metadata_version,schema_version,request_id,acknowledged_ordinal,next_at)
+	    VALUES(?,?,?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,0,?)
+	    ON CONFLICT(document_id) DO UPDATE SET attempt_id=excluded.attempt_id,target=excluded.target,
+	      vector_target=excluded.vector_target,vector_profile_hash=excluded.vector_profile_hash,version_id=excluded.version_id,epoch=excluded.epoch,
+	      metadata_version=excluded.metadata_version,schema_version=excluded.schema_version,request_id=excluded.request_id,acknowledged_ordinal=0,next_at=excluded.next_at`,
+		document.ID, attemptID, kb.PublicationTarget, vectorTarget, profileHash, document.Current.ID, epoch, document.MetadataVersion, max(1, schema.Version), requestID, at).Error; err != nil {
+		return err
+	}
+	return t.db.WithContext(ctx).Exec(`UPDATE knowledge_documents SET metadata_sync='pending' WHERE space_id=? AND kb_id=? AND id=? AND metadata_version=?`,
+		document.Scope.Space, document.Scope.KB, document.ID, document.MetadataVersion).Error
+}
+
+// ScheduleMetadataSchemaProjection 将新 Schema 快照投影到当前 KB 所有已发布文档，不在 API 事务中读取或处理正文。
+func (t txStore) ScheduleMetadataSchemaProjection(ctx context.Context, space, kb string, schemaVersion int, requestID string, at time.Time) error {
+	// 1. 单条 INSERT...SELECT 建立每个生效文档的可恢复任务，分片正文由 Worker 按页读取。
+	if err := t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_document_metadata_projections(
+	    document_id,attempt_id,target,vector_target,vector_profile_hash,version_id,epoch,metadata_version,schema_version,request_id,acknowledged_ordinal,next_at)
+	    SELECT d.id,gen_random_uuid(),k.publication_target,NULLIF(k.vector_publication_target,''),NULLIF(k.vector_profile_hash,''),cv.id,
+	      nextval('knowledge_projection_write_epoch'),d.metadata_version,?,?,0,?
+	    FROM knowledge_documents d
+	    JOIN knowledge_bases k ON (k.space_id,k.id)=(d.space_id,d.kb_id)
+	    JOIN knowledge_document_versions cv ON cv.document_id=d.id AND cv.published_seq IS NOT NULL AND cv.superseded_seq IS NULL
+	    WHERE d.space_id=? AND d.kb_id=? AND d.withdrawn_at IS NULL AND k.status='active' AND k.bm25
+	      AND k.publication_target IS NOT NULL AND (NOT k.vector OR (k.vector_publication_target IS NOT NULL AND k.vector_profile_hash IS NOT NULL))
+	    ON CONFLICT(document_id) DO UPDATE SET attempt_id=excluded.attempt_id,target=excluded.target,vector_target=excluded.vector_target,
+	      vector_profile_hash=excluded.vector_profile_hash,version_id=excluded.version_id,epoch=excluded.epoch,
+	      metadata_version=excluded.metadata_version,schema_version=excluded.schema_version,request_id=excluded.request_id,
+	      acknowledged_ordinal=0,lease_id=NULL,lease_until=NULL,next_at=excluded.next_at`,
+		schemaVersion, requestID, at, space, kb).Error; err != nil {
+		return err
+	}
+	// 2. 与任务登记同事务标记尚需收敛的生效文档；无生效索引的文档保持已同步。
+	return t.db.WithContext(ctx).Exec(`UPDATE knowledge_documents d SET metadata_sync='pending'
+	    FROM knowledge_bases k WHERE (k.space_id,k.id)=(d.space_id,d.kb_id) AND d.space_id=? AND d.kb_id=?
+	      AND d.withdrawn_at IS NULL AND k.status='active' AND k.bm25 AND k.publication_target IS NOT NULL
+	      AND EXISTS (SELECT 1 FROM knowledge_document_versions v WHERE v.document_id=d.id AND v.published_seq IS NOT NULL AND v.superseded_seq IS NULL)`, space, kb).Error
 }
 
 // InsertVersion 写入不可变新版、尝试和更新时间；同库有效哈希冲突时返回重复文档。
@@ -419,13 +644,33 @@ func (t txStore) WithdrawDocument(ctx context.Context, s governance.DocumentScop
 	if err := db.Exec(`UPDATE knowledge_document_versions SET status='cancelled',error_code='document_withdrawn' WHERE document_id=? AND status IN ('queued','processing')`, id).Error; err != nil {
 		return err
 	}
-	// 3. 权威撤下过滤保护残留投影，同事务释放预留并以更高写版本登记清理。
+	// 3. 释放预留前登记清理，首发尚未提交时仍需保存已经发起写入的物理索引目标。
+	if err := t.resetWithdrawalCleanup(ctx, s, id, w.At); err != nil {
+		return err
+	}
 	if err := db.Exec(`UPDATE knowledge_publications p SET status='blocked',failure_code='document_withdrawn',seq=NULL,target=NULL,
 	    acknowledged_ordinal=0,closed_ordinal=0,lease_id=NULL,lease_until=NULL FROM knowledge_document_attempts a
 	    JOIN knowledge_document_versions v ON v.id=a.version_id WHERE p.attempt_id=a.id AND v.document_id=? AND p.status<>'completed'`, id).Error; err != nil {
 		return err
 	}
-	return t.resetWithdrawalCleanup(ctx, s, id, w.At)
+	return nil
+}
+
+// MarkDocumentDeleted 在治理事务内隐藏文档并释放其导入幂等键；原件由后续保留策略处理。
+func (t txStore) MarkDocumentDeleted(ctx context.Context, s governance.DocumentScope, id string, at time.Time) error {
+	result := t.db.WithContext(ctx).Exec(`UPDATE knowledge_documents
+	    SET deleted_at=?,updated_at=?,url_import_key=NULL,url_import_fingerprint=NULL,text_import_key=NULL,text_import_fingerprint=NULL
+	    WHERE space_id=? AND kb_id=? AND id=? AND deleted_at IS NULL`, at, at, s.Space, s.KB, id)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return governance.ErrDocumentState
+	}
+	// 1. 同事务登记原件清理候选；保留期限由独立策略确认，purge_after 默认空且不可领取。
+	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_document_deletion_tasks(task_id,space_id,kb_id,document_id,next_at)
+	    VALUES(?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET next_at=excluded.next_at,done=false,lease_id=NULL,lease_until=NULL`,
+		uuid.NewString(), s.Space, s.KB, id, at).Error
 }
 
 func insertAttempt(db *gorm.DB, a governance.DocumentAttempt) error {

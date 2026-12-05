@@ -5,8 +5,9 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"myai-knowledge/internal/graphlex"
 )
 
 type Name struct {
@@ -38,7 +39,7 @@ func NewDictionary(names []Name) (*Dictionary, error) {
 		if !canonicalID(name.Entity) || len(name.Text) > 512 || !utf8.ValidString(name.Text) || strings.ContainsRune(name.Text, 0) {
 			return nil, errors.New("知识库实体词典项无效")
 		}
-		word := []rune(normalize(name.Text))
+		word := []rune(graphlex.Normalize(name.Text))
 		if len(word) < 2 || len(word) > 64 {
 			continue
 		}
@@ -93,7 +94,7 @@ func (d *Dictionary) Match(question string, limit int) []string {
 	}
 	state := 0
 	var hits []nameHit
-	for i, ch := range []rune(normalize(question)) {
+	for i, ch := range []rune(graphlex.Normalize(question)) {
 		state = d.step(state, ch)
 		for at := state; at > 0; at = d.nodes[at].suffix {
 			if ids := d.names[at]; len(ids) == 1 {
@@ -131,24 +132,4 @@ func (d *Dictionary) step(state int, ch rune) int {
 		state = d.nodes[state].fail
 	}
 	return d.nodes[state].next[ch]
-}
-
-func normalize(text string) string {
-	var b strings.Builder
-	blank := false
-	for _, r := range text {
-		if unicode.IsSpace(r) {
-			blank = b.Len() != 0
-			continue
-		}
-		if blank {
-			b.WriteByte(' ')
-			blank = false
-		}
-		if r >= '\uff01' && r <= '\uff5e' {
-			r -= 0xfee0
-		}
-		b.WriteRune(unicode.ToLower(r))
-	}
-	return b.String()
 }

@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
+	"myai-knowledge/internal/credentialcrypt"
+	"myai-knowledge/internal/modelruntime"
 )
 
 const (
@@ -28,7 +30,10 @@ const (
 type Service struct {
 	store             Store
 	dummy             []byte
-	vectorProfileHash string // 当前部署唯一批准的 Embedding Profile 摘要；空值表示向量能力关闭。
+	vectorProfileHash string                 // 当前部署唯一批准的 Embedding Profile 摘要；空值表示向量能力关闭。
+	credentialVault   *credentialcrypt.Vault // Go 进程持有的可选版本化密钥环。
+	probeRuntime      *modelruntime.Runtime  // 在整个实例内共享的合成模型探测预算。
+	kbModelRuntime    *modelruntime.Runtime  // 知识库正文调用共享的出站预算和动态授权。
 }
 
 // NewService wires the governance store and prepares a dummy verifier for unknown-account logins.
@@ -37,7 +42,7 @@ func NewService(store Store) (*Service, error) {
 }
 
 // NewServiceWithVectorProfile 使用部署期唯一向量 Profile 初始化治理服务；空值保持向量能力关闭。
-func NewServiceWithVectorProfile(store Store, profileHash string) (*Service, error) {
+func NewServiceWithVectorProfile(store Store, profileHash string, vaults ...*credentialcrypt.Vault) (*Service, error) {
 	// 1. 校验完整 SHA-256 身份，拒绝把维度或任意请求文本当作 Profile 标识。
 	if profileHash != "" {
 		decoded, err := hex.DecodeString(profileHash)
@@ -49,7 +54,21 @@ func NewServiceWithVectorProfile(store Store, profileHash string) (*Service, err
 	if err != nil {
 		return nil, err
 	}
-	return &Service{store: store, dummy: dummy, vectorProfileHash: profileHash}, nil
+	service := &Service{store: store, dummy: dummy, vectorProfileHash: profileHash}
+	if len(vaults) > 0 {
+		service.credentialVault = vaults[0]
+	}
+	if service.credentialVault != nil {
+		service.probeRuntime, err = modelruntime.New(credentialProbeGate{})
+		if err != nil {
+			return nil, err
+		}
+		service.kbModelRuntime, err = modelruntime.New(kbModelGate{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return service, nil
 }
 
 // Bootstrap provisions only the first account; later calls cannot replace it or change its password.
@@ -114,7 +133,7 @@ func (s *Service) Login(ctx context.Context, email, password string) (Identity, 
 	return s.Identity(ctx, secret)
 }
 
-// Identity resolves a live session from its cookie secret, including the current active memberships.
+// Identity 依据浏览器会话或个人管理 API Token 的秘密读取当前有效账号及活动空间授权。
 func (s *Service) Identity(ctx context.Context, secret string) (Identity, error) {
 	digest, valid := digestSecret(secret)
 	if !valid {
@@ -377,6 +396,9 @@ func (s *Service) Accept(ctx context.Context, secret, session, requestID, displa
 			if err != nil {
 				return err
 			}
+			if identity.AuthMethod != AuthMethodSession {
+				return ErrEmailMismatch
+			}
 			member = identity.User
 		} else {
 			if newAccount.Email != inv.Email {
@@ -507,10 +529,14 @@ func newSecret() (string, error) {
 }
 
 func digestSecret(secret string) ([]byte, bool) {
-	if len(secret) != base64.RawURLEncoding.EncodedLen(32) {
+	encoded := secret
+	if len(secret) == len(apiTokenSecretPrefix)+base64.RawURLEncoding.EncodedLen(32) && strings.HasPrefix(secret, apiTokenSecretPrefix) {
+		encoded = strings.TrimPrefix(secret, apiTokenSecretPrefix)
+	}
+	if len(encoded) != base64.RawURLEncoding.EncodedLen(32) {
 		return nil, false
 	}
-	if b, err := base64.RawURLEncoding.Strict().DecodeString(secret); err != nil || len(b) != 32 {
+	if b, err := base64.RawURLEncoding.Strict().DecodeString(encoded); err != nil || len(b) != 32 {
 		return nil, false
 	}
 	digest := sha256.Sum256([]byte(secret))

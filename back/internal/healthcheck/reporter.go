@@ -3,6 +3,8 @@ package healthcheck
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -38,12 +40,91 @@ type Queue struct {
 	OldestPendingAge int64  `json:"oldest_pending_age_s"` // 最老待执行任务的等待秒数；无积压时为 0。
 }
 
+// Metrics 保存当前实例的运行质量指标；样本不足时省略相应字段。
+type Metrics struct {
+	IngestSuccessRate *float64 `json:"ingest_success_rate_24h,omitempty"` // 过去 24 小时的终态解析尝试中成功的比例。
+	SearchP95MS       *int64   `json:"search_p95_ms_1h,omitempty"`        // 最近 60 个完整 UTC 分钟成功检索的 P95 分桶上界。
+	MCPCalls          *int64   `json:"mcp_calls_1h,omitempty"`            // 过去 1 小时已提交审计的 MCP 工具调用数。
+}
+
+// BackgroundProbe 低频执行耗时较高的合成依赖检查，请求路径仅读取最近一次结果。
+type BackgroundProbe struct {
+	name     string        // 组件固定标识。
+	check    CheckFunc     // 不接收用户数据的合成探针。
+	timeout  time.Duration // 单次探针的最长时长。
+	interval time.Duration // 两次探针之间的最小间隔。
+	logger   *slog.Logger  // 日志工厂创建的脱敏日志入口。
+	mu       sync.RWMutex  // 保护最近探针快照。
+	state    Component     // 首次探针完成前保持 unknown。
+}
+
+// NewBackgroundProbe 创建带周期与超时限制的可选依赖后台探针。
+func NewBackgroundProbe(name string, interval, timeout time.Duration, check CheckFunc, logger *slog.Logger) (*BackgroundProbe, error) {
+	// 1. 校验组件标识、周期、超时及可观测日志入口；无效设置不创建后台任务。
+	if name == "" || interval <= 0 || timeout <= 0 || check == nil || logger == nil {
+		return nil, errors.New("后台探针配置无效")
+	}
+	// 2. 首次检查前明确报告 unknown，避免把尚未验证的解析能力展示为正常。
+	return &BackgroundProbe{name: name, interval: interval, timeout: timeout, check: check, logger: logger,
+		state: Component{Name: name, Status: statusUnknown, Message: "等待首次探针结果"}}, nil
+}
+
+// Snapshot 返回最近一次脱敏状态，不会触发网络请求或资源创建。
+func (p *BackgroundProbe) Snapshot() Component {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.state
+}
+
+// Run 启动后立即执行合成检查，随后按周期刷新；退出时最多等待当前探针超时。
+func (p *BackgroundProbe) Run(ctx context.Context) {
+	// 1. 创建固定周期计时器，并在运行循环退出时释放资源。
+	ticker := time.NewTicker(p.interval)
+	defer ticker.Stop()
+	// 2. 立即检查一次，后续周期刷新；取消上下文时等待当前限时探针收敛。
+	for {
+		p.checkOnce(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (p *BackgroundProbe) checkOnce(parent context.Context) {
+	// 1. 给探针单独设置时间预算，记录开始时间；调用只使用合成输入。
+	ctx, cancel := context.WithTimeout(parent, p.timeout)
+	started := time.Now()
+	_, err := p.check(ctx)
+	if parent.Err() != nil {
+		cancel()
+		return
+	}
+	// 2. 错误统一映射为脱敏状态，日志只写稳定事件和错误类型。
+	component := Component{Name: p.name, LatencyMS: time.Since(started).Milliseconds()}
+	if err != nil {
+		component.Status = statusDegraded
+		component.Message = "独立解析探针失败"
+		p.logger.Warn("独立解析依赖探针未通过", "event", "health.parser_heavy_probe_failed", "cause_type", fmt.Sprintf("%T", err))
+	} else {
+		component.Status = statusOK
+		component.Message = "合成文档解析正常"
+	}
+	cancel()
+	// 3. 原子发布完整快照，管理请求不会触发探针重跑。
+	p.mu.Lock()
+	p.state = component
+	p.mu.Unlock()
+}
+
 // Report 是供平台管理员查看的脱敏运行状态快照。
 type Report struct {
-	Status     string      `json:"status"`     // 总体状态为 ok、degraded 或 down。
-	CheckedAt  time.Time   `json:"checked_at"` // 本次快照完成时间，使用 UTC。
-	Components []Component `json:"components"` // 固定顺序的组件健康状态。
-	Queues     []Queue     `json:"queues"`     // 当前部署启用的实际队列。
+	Status     string      `json:"status"`           // 总体状态为 ok、degraded 或 down。
+	CheckedAt  time.Time   `json:"checked_at"`       // 本次快照完成时间，使用 UTC。
+	Components []Component `json:"components"`       // 固定顺序的组件健康状态。
+	Queues     []Queue     `json:"queues"`           // 当前部署启用的实际队列。
+	Metrics    Metrics     `json:"metrics,omitzero"` // 来自持久化记录的统计；无可确认指标时省略。
 }
 
 // CheckFunc 检查一个已配置依赖并可选返回安全版本字符串。
@@ -59,16 +140,18 @@ type QueueInspector interface {
 
 // Dependencies 收集启动时实际装配的依赖探针和异步队列观察器。
 type Dependencies struct {
-	Postgres    CheckFunc      // PostgreSQL 连通性探针；未配置时为空。
-	Redis       CheckFunc      // Redis 连通性探针；未配置时为空。
-	ObjectStore CheckFunc      // S3/MinIO Bucket 权限探针；未配置时为空。
-	OpenSearch  CheckFunc      // 已绑定 BM25 物理索引探针；未配置时为空。
-	ParserLight CheckFunc      // Python 常驻解析器状态探针；未配置时为空。
-	Neo4j       CheckFunc      // Neo4j 连通性探针；未配置时为空。
-	ParserHeavy CheckFunc      // 独立重型解析节点探针；未配置时为空。
-	WorkerReady func() bool    // Asynq Worker 启动状态；为空时报告未知。
-	Inspector   QueueInspector // 队列只读观察器；为空时不返回队列数据。
-	QueueNames  []string       // 当前实例实际启用的队列名。
+	Postgres            CheckFunc                                         // PostgreSQL 连通性探针；未配置时为空。
+	Redis               CheckFunc                                         // Redis 连通性探针；未配置时为空。
+	ObjectStore         CheckFunc                                         // S3/MinIO Bucket 权限探针；未配置时为空。
+	OpenSearch          CheckFunc                                         // 已绑定 BM25 物理索引探针；未配置时为空。
+	ParserLight         CheckFunc                                         // Python 常驻解析器状态探针；未配置时为空。
+	Neo4j               CheckFunc                                         // Neo4j 连通性探针；未配置时为空。
+	ParserHeavy         CheckFunc                                         // 独立重型解析节点探针；未配置时为空。
+	ParserHeavySnapshot func() Component                                  // 高耗时后台探针的最近状态；非空时请求不直接创建沙盒。
+	WorkerReady         func() bool                                       // Asynq Worker 启动状态；为空时报告未知。
+	Inspector           QueueInspector                                    // 队列只读观察器；为空时不返回队列数据。
+	QueueNames          []string                                          // 当前实例实际启用的队列名。
+	Metrics             func(context.Context, time.Time) (Metrics, error) // 可选指标读取器，接收快照时刻。
 }
 
 // Reporter 并发运行有界依赖探针，并缓存短期队列快照以避免管理端轮询放大负载。
@@ -111,6 +194,14 @@ func (r *Reporter) Snapshot(ctx context.Context) Report {
 	for index := 2; index < len(componentOrder); index++ {
 		name := componentOrder[index]
 		index, name := index, name
+		if name == "parser_heavy" && r.dependencies.ParserHeavySnapshot != nil {
+			component := r.dependencies.ParserHeavySnapshot()
+			if component.Name != name || !validComponentStatus(component.Status) {
+				component = Component{Name: name, Status: statusUnknown, Message: "独立解析探针状态无效"}
+			}
+			components[index] = component
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -130,7 +221,20 @@ func (r *Reporter) Snapshot(ctx context.Context) Report {
 	}
 	components[0] = Component{Name: "api", Status: statusOK, Message: "API 正常响应"}
 
-	// 3. 读取实际队列的积压和滚动 24 小时失败数；队列错误只返回脱敏状态，不泄露任务内容。
+	// 3. 并行读取持久化统计。读取失败只省略指标，其他健康检查照常返回。
+	var metrics Metrics
+	if read := r.dependencies.Metrics; read != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			child, cancel := context.WithTimeout(ctx, probeTimeout)
+			defer cancel()
+			if value, err := read(child, started); err == nil {
+				metrics = value
+			}
+		}()
+	}
+	// 4. 读取实际队列的积压和滚动 24 小时失败数；队列错误只返回脱敏状态，不泄露任务内容。
 	queues, queueIssue := r.queueSnapshot(ctx)
 	wg.Wait()
 	components[0].LatencyMS = time.Since(started).Milliseconds()
@@ -139,9 +243,13 @@ func (r *Reporter) Snapshot(ctx context.Context) Report {
 		components[1].Message = "部分队列状态无法完整读取或失败统计达到上限"
 	}
 	status := overallStatus(components)
-	report := Report{Status: status, CheckedAt: time.Now().UTC(), Components: components, Queues: queues}
+	report := Report{Status: status, CheckedAt: time.Now().UTC(), Components: components, Queues: queues, Metrics: metrics}
 	r.cached, r.cachedAt = report, time.Now()
 	return cloneReport(report)
+}
+
+func validComponentStatus(status string) bool {
+	return status == statusOK || status == statusDegraded || status == statusDown || status == statusUnknown
 }
 
 // checkComponent 对单项依赖执行限时探测，并把异常归一化为稳定中文状态。
@@ -278,8 +386,20 @@ func unconfiguredMessage(name string) string {
 
 // cloneReport 复制切片字段，避免调用方修改缓存中的共享快照。
 func cloneReport(report Report) Report {
-	// 1. 报告仅包含值类型数据，复制两个切片即可隔离缓存状态。
+	// 1. 隔离缓存中的切片和可空指标，调用方可独立使用快照。
 	report.Components = append([]Component(nil), report.Components...)
 	report.Queues = append([]Queue(nil), report.Queues...)
+	if value := report.Metrics.IngestSuccessRate; value != nil {
+		copy := *value
+		report.Metrics.IngestSuccessRate = &copy
+	}
+	if value := report.Metrics.SearchP95MS; value != nil {
+		copy := *value
+		report.Metrics.SearchP95MS = &copy
+	}
+	if value := report.Metrics.MCPCalls; value != nil {
+		copy := *value
+		report.Metrics.MCPCalls = &copy
+	}
 	return report
 }

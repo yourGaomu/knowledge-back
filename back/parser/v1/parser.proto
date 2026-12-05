@@ -7,6 +7,18 @@ service Parser {
   rpc Parse(ParseRequest) returns (ParseResponse);
   // 仅供受信 Go 进程检查就绪和读取脱敏计数。
   rpc Status(StatusRequest) returns (StatusResponse);
+  // 按受信 Go 进程的授权裁决读取 PDF 总页数或渲染一个派生 PNG 页面。
+  rpc PreviewPDF(PDFPreviewRequest) returns (PDFPreviewResponse);
+}
+
+message PDFPreviewRequest {
+  bytes content = 1; // PDF 原件字节，沿用解析协议的原件大小上限。
+  uint32 page = 2; // 0 只读总页数，指定页的序号从 1 起。
+}
+
+message PDFPreviewResponse {
+  uint32 page_count = 1; // 原件的总页数，包含空白页。
+  bytes png = 2; // 指定页的 PNG 字节；仅查询页数或超出总页数时为空。
 }
 
 message StatusRequest {}

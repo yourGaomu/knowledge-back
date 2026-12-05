@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"myai-knowledge/internal/registry"
 )
@@ -114,8 +115,8 @@ func TestRerankFactoriesUseSeparateContracts(t *testing.T) {
 
 func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 	f := factories(t)
-	text := "说明：公司甲批准制度乙。"
-	answer := `[{"subject":"公司甲","predicate":"批准","object":"制度乙","evidence":"公司甲批准制度乙"}]`
+	text := "说明：公司甲（Company A）批准制度乙。"
+	answer := `[{"subject":"公司甲","predicate":"批准","object":"制度乙","subject_aliases":["Company A"],"object_aliases":[],"evidence":"公司甲（Company A）批准制度乙"}]`
 	endpoint := fakeEndpoint(func(_ context.Context, operation string, input, output any) error {
 		request := input.(chatRequest)
 		if operation != "chat/completions" || request.Stream || request.Messages[0].Role != "system" || request.Messages[1] != (message{Role: "user", Content: text}) || request.Messages[0].Content == text {
@@ -124,6 +125,7 @@ func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 		resp := output.(*chatResponse)
 		resp.Choices = []chatChoice{{Finish: "stop"}}
 		resp.Choices[0].Message.Content = answer
+		resp.Usage = json.RawMessage(`{"prompt_tokens":41,"completion_tokens":12,"total_tokens":53}`)
 		return nil
 	})
 	config := Config{Endpoint: endpoint, Model: "fixture"}
@@ -138,13 +140,31 @@ func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	facts, err := graph.Extract(t.Context(), text)
-	if err != nil || len(facts) != 1 || facts[0].StartRune != 3 || facts[0].EndRune != 11 {
-		t.Fatalf("证据的 Unicode 范围不正确：%v / %v", facts, err)
+	extraction, err := graph.Extract(t.Context(), text)
+	if err != nil || len(extraction.Facts) != 1 || extraction.Facts[0].StartRune != 3 ||
+		extraction.Facts[0].EndRune != 3+utf8.RuneCountInString("公司甲（Company A）批准制度乙") ||
+		!reflect.DeepEqual(extraction.Facts[0].SubjectAliases, []string{"Company A"}) || extraction.Usage == nil ||
+		*extraction.Usage != (TokenUsage{Input: 41, Output: 12}) {
+		t.Fatalf("证据的 Unicode 范围或用量不正确：%v", err)
 	}
-	answer = strings.ReplaceAll(answer, "公司甲批准制度乙", "公司甲拒绝制度乙")
-	if facts, err := graph.Extract(t.Context(), text); facts != nil || !errors.Is(err, ErrResponse) {
-		t.Fatalf("未拒绝不在原文的证据：%v / %v", facts, err)
+	answer = strings.Replace(answer, "Company A", "not present", 1)
+	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || !errors.Is(err, ErrResponse) {
+		t.Fatalf("没有原文出处的别名未拒绝：%v", err)
+	}
+	answer = strings.ReplaceAll(answer, "批准制度乙", "拒绝制度乙")
+	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || result.Usage == nil || !errors.Is(err, ErrResponse) {
+		t.Fatalf("无效原文证据未拒绝或供应商用量丢失：%v", err)
+	}
+}
+
+func TestChatUsageUnknownWhenMissingOrInvalid(t *testing.T) {
+	for _, raw := range []string{"", "null", `{}`, `{"prompt_tokens":0,"completion_tokens":0}`, `{"prompt_tokens":3,"completion_tokens":-1,"total_tokens":2}`, `{"prompt_tokens":4,"completion_tokens":5,"total_tokens":8}`, `{"prompt_tokens":"1","completion_tokens":2,"total_tokens":3}`} {
+		if got := parseChatUsage(json.RawMessage(raw)); got != nil {
+			t.Fatalf("应报告未知用量：%s", raw)
+		}
+	}
+	if got := parseChatUsage(json.RawMessage(`{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`)); got == nil || *got != (TokenUsage{}) {
+		t.Fatal("供应商明确报告零用量时应保留零值")
 	}
 }
 

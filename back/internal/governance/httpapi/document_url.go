@@ -11,7 +11,7 @@ import (
 type urlImportRequest struct {
 	URL   string     `json:"url"`   // 必填。公开 HTTP/HTTPS 地址。
 	Title string     `json:"title"` // 可选。为空时从网页或文件名提取。
-	Meta  uploadMeta `json:"meta"`  // 可选。复用上传元数据 DTO，当前支持标题和标签。
+	Meta  uploadMeta `json:"meta"`  // 可选。复用上传元数据 DTO，包含标题、标签和 Schema 字段值。
 }
 
 // importDocumentURL 接收空间、库、JSON 地址与可选 Idempotency-Key，经授权后抓取并登记。
@@ -36,16 +36,22 @@ func (h *handler) importDocumentURL(c *gin.Context) {
 	if !h.decode(w, r, &in) {
 		return
 	}
-	if len(in.Meta.Builtin) != 0 || len(in.Meta.Metadata) != 0 {
-		h.fail(w, r, governance.ErrValidation)
-		return
-	}
 	if in.Title == "" {
 		in.Title = in.Meta.Title
 	}
+	builtin, err := decodeMetadataValues(in.Meta.Builtin)
+	if err != nil {
+		h.fail(w, r, governance.ErrValidation)
+		return
+	}
+	metadata, err := decodeMetadataValues(in.Meta.Metadata)
+	if err != nil {
+		h.fail(w, r, governance.ErrValidation)
+		return
+	}
 	// 2. 抓取成功并完成事务登记后返回排队版本。后续解析由 Worker 执行。
 	doc, version, err := h.documents.ImportURL(r.Context(), secret, scope, requestID(r), governance.URLImportRequest{
-		URL: in.URL, Title: in.Title, Tags: in.Meta.Tags, Key: r.Header.Get("Idempotency-Key"),
+		URL: in.URL, Title: in.Title, Tags: in.Meta.Tags, Builtin: builtin, Metadata: metadata, Key: r.Header.Get("Idempotency-Key"),
 	})
 	if err != nil {
 		h.fail(w, r, err)

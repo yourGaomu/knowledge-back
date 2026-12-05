@@ -96,6 +96,9 @@ func (s *Service) UpdateAdminUser(ctx context.Context, secret, requestID, userID
 			if err := tx.RevokeUserSessions(ctx, target.ID); err != nil {
 				return err
 			}
+			if err := tx.RevokeUserAPITokens(ctx, target.ID, now()); err != nil {
+				return err
+			}
 			if err := tx.RevokeUserMCPTokens(ctx, target.ID); err != nil {
 				return err
 			}

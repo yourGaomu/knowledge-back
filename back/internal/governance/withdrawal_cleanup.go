@@ -45,7 +45,7 @@ type WithdrawalCleanupStore interface {
 
 type WithdrawalCleanupSource interface {
 	// PendingWithdrawalCleanups 返回当前 BM25/向量物理目标可领取的任务 UUID。
-	PendingWithdrawalCleanups(context.Context, string, string, string, int) ([]string, error)
+	PendingWithdrawalCleanups(ctx context.Context, target, vectorTarget, profileHash string, perKB bool, limit int) ([]string, error)
 }
 
 type WithdrawalCleanupIndex interface {
@@ -55,10 +55,11 @@ type WithdrawalCleanupIndex interface {
 }
 
 type WithdrawalCleanupWorker struct {
-	Auth   *Service               // 已验证的治理存储与事务。
-	Index  WithdrawalCleanupIndex // 限定到启动时绑定的 BM25 投影。
-	Vector VectorPublicationIndex // 可选的向量投影清理端口。
-	Logger *slog.Logger           // 日志工厂提供的记录器。
+	Auth          *Service                 // 已验证的治理存储与事务。
+	Index         WithdrawalCleanupIndex   // 限定到启动时绑定的 BM25 投影。
+	Vector        VectorPublicationIndex   // 可选的向量投影清理端口。
+	VectorFactory VectorMaintenanceFactory // 每库活动目标的物理写入工厂，可选。
+	Logger        *slog.Logger             // 日志工厂提供的记录器。
 }
 
 // Handle 仅接收尝试 UUID，每次清理一个有界批次，任务失败可持久化重试。
@@ -105,10 +106,15 @@ func (w WithdrawalCleanupWorker) Handle(ctx context.Context, task *asynq.Task) e
 	indexCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	writeErr := w.Index.CleanWithdrawal(indexCtx, p, chunks)
 	if writeErr == nil && p.VectorTarget != "" {
-		if w.Vector == nil || p.VectorTarget != w.Vector.Destination() || p.VectorProfileHash != w.Vector.ProfileHash() {
-			writeErr = errors.New("撤下向量清理目标或 Profile 已改变")
-		} else {
+		vector, err := openActiveVectorMaintenance(indexCtx, w.Auth, w.VectorFactory, p.Scope, p.VectorTarget, p.VectorProfileHash)
+		if err != nil {
+			writeErr = err
+		} else if vector != nil {
+			writeErr = vector.CleanWithdrawal(indexCtx, p, chunks)
+		} else if w.Vector != nil && p.VectorTarget == w.Vector.Destination() && p.VectorProfileHash == w.Vector.ProfileHash() {
 			writeErr = w.Vector.CleanWithdrawal(indexCtx, p, chunks)
+		} else {
+			writeErr = ErrVectorUnavailable
 		}
 	}
 	cancel()
@@ -152,7 +158,7 @@ func (w WithdrawalCleanupWorker) Dispatch(ctx context.Context, source Withdrawal
 		if w.Vector != nil {
 			vectorTarget, profileHash = w.Vector.Destination(), w.Vector.ProfileHash()
 		}
-		ids, err := source.PendingWithdrawalCleanups(bounded, w.Index.Destination(), vectorTarget, profileHash, 32)
+		ids, err := source.PendingWithdrawalCleanups(bounded, w.Index.Destination(), vectorTarget, profileHash, w.VectorFactory != nil, 32)
 		if err != nil && ctx.Err() == nil {
 			_ = w.logError("扫描撤下清理任务失败", "", err)
 		}

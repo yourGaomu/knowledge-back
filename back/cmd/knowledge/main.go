@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +26,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"myai-knowledge/internal/credentialcrypt"
+	"myai-knowledge/internal/embeddingprofile"
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/governance/httpapi"
 	"myai-knowledge/internal/governance/pgstore"
@@ -129,6 +133,13 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err != nil {
 		return err
 	}
+	credentialVault, err := credentialVaultFromEnv()
+	if err != nil {
+		return err
+	}
+	if credentialVault != nil {
+		defer credentialVault.Close()
+	}
 	vectorProfileHash := ""
 	if embeddingConfigured {
 		vectorProfileHash, err = embeddingProfile.Hash()
@@ -153,10 +164,11 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err := governanceStore.Migrate(startup); err != nil {
 		return safeStartupError("执行治理数据库迁移", err)
 	}
-	if err := governanceStore.RequireVectorProfile(startup, vectorProfileHash); err != nil {
+	perKBVectorConfigured := credentialVault != nil && strings.TrimSpace(os.Getenv("KNOWLEDGE_OPENSEARCH_URL")) != ""
+	if err := governanceStore.RequireVectorProfile(startup, vectorProfileHash, perKBVectorConfigured); err != nil {
 		return safeStartupError("核对知识库向量 Profile 与部署配置", err)
 	}
-	governanceService, err := governance.NewServiceWithVectorProfile(governanceStore, vectorProfileHash)
+	governanceService, err := governance.NewServiceWithVectorProfile(governanceStore, vectorProfileHash, credentialVault)
 	if err != nil {
 		return safeStartupError("初始化治理服务", err)
 	}
@@ -216,6 +228,15 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err != nil {
 		return safeStartupError("初始化解析策略控制器", err)
 	}
+	var sandboxHealthProbe *healthcheck.BackgroundProbe
+	if sandboxParser != nil {
+		// 3.1.1 低频验证真实沙盒解析往返；管理健康接口只读该探针快照。
+		sandboxHealthProbe, err = healthcheck.NewBackgroundProbe("parser_heavy", 5*time.Minute, 45*time.Second,
+			func(ctx context.Context) (string, error) { return "", sandboxParser.Check(ctx) }, factory.Logger("health.parser_heavy"))
+		if err != nil {
+			return safeStartupError("初始化独立解析健康探针", err)
+		}
+	}
 	fileMiB, err := readMiBLimit("KNOWLEDGE_MAX_FILE_MIB", 64, 128)
 	if err != nil {
 		return err
@@ -224,7 +245,7 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err != nil {
 		return err
 	}
-	documents := &governance.DocumentService{Auth: governanceService, Objects: objects,
+	documents := &governance.DocumentService{Auth: governanceService, Objects: objects, PDFRenderer: parserController,
 		MaxFileBytes: fileMiB << 20, URLHTMLBytes: htmlMiB << 20,
 		Multipart: multipartstore.S3{Client: client, Bucket: objects.Bucket}, URLFetcher: urlimport.New(fileMiB<<20, htmlMiB<<20)}
 	// 3.1 正式发布和检索共用同一个经过校验的索引实例；未配置时两项能力均关闭。
@@ -236,22 +257,34 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	var publisher *governance.PublicationWorker
 	var cleanup *governance.WithdrawalCleanupWorker
 	var chunkProjector *governance.ChunkProjectionWorker
+	var metadataProjector *governance.DocumentMetadataProjectionWorker
+	var embeddingWorker *governance.EmbeddingBackfillWorker
+	var deletionWorker *governance.DocumentDeletionWorker
 	var search *governance.SearchService
+	var searchMetrics *searchLatencyRecorder
 	var mcpRuntime *mcpserver.Runtime
 	var vectorIndex opensearch.VectorChannel
 	var vectorSearch governance.VectorSearchIndex
-	var reportVector func() []registry.Report
+	var vectorFactories *registry.Registry[opensearch.VectorConfig, opensearch.VectorChannel]
 	if embeddingConfigured && sink == nil {
 		return errors.New("配置向量 Embedding 前，必须先配置正式 OpenSearch BM25 发布索引")
 	}
+	if sink != nil && (embeddingConfigured || governanceService.SpaceModelsEnabled()) {
+		vectorFactories, err = opensearch.NewVectorRegistry()
+		if err != nil {
+			return safeStartupError("注册向量索引工厂", err)
+		}
+		reports = append(reports, vectorFactories.Reports)
+	}
 	if embeddingConfigured {
-		vectorIndex, reportVector, err = configureVector(ctx, embeddingProfile, embeddingProvider)
+		vectorIndex, err = configureVector(ctx, vectorFactories, embeddingProfile, embeddingProvider)
 		if err != nil {
 			return safeStartupError("连接并校验 OpenSearch 向量索引", err)
 		}
 		vectorSearch = retrieval.VectorRetriever{Index: vectorIndex, Embedder: embeddingProvider, Profile: embeddingProfile}
 	}
 	if sink != nil {
+		documents.MetadataFilteringEnabled = true
 		strategies, err := retrieval.NewFusionRegistry()
 		if err != nil {
 			return safeStartupError("注册检索排序策略", err)
@@ -261,14 +294,44 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 			return safeStartupError("装配检索排序策略", err)
 		}
 		reports = append(reports, reportBM25, strategies.Reports)
-		if reportVector != nil {
-			reports = append(reports, reportVector)
-		}
 		documents.RestoreTarget = sink.Destination()
 		publisher = &governance.PublicationWorker{Auth: governanceService, Index: sink, Vector: vectorIndex, Logger: factory.Logger("publication.worker")}
 		cleanup = &governance.WithdrawalCleanupWorker{Auth: governanceService, Index: sink, Vector: vectorIndex, Logger: factory.Logger("withdrawal.cleanup")}
 		chunkProjector = &governance.ChunkProjectionWorker{Auth: governanceService, Index: sink, Vector: vectorIndex, Logger: factory.Logger("chunk.projection")}
+		var vectorMetadata governance.VectorMetadataProjectionIndex
+		if vectorIndex != nil {
+			var ok bool
+			vectorMetadata, ok = vectorIndex.(governance.VectorMetadataProjectionIndex)
+			if !ok {
+				return errors.New("向量索引未实现文档元数据投影接口")
+			}
+		}
+		metadataProjector = &governance.DocumentMetadataProjectionWorker{Auth: governanceService, Index: sink, Vector: vectorMetadata, Logger: factory.Logger("document.metadata_projection")}
 		search = &governance.SearchService{Auth: governanceService, Index: sink, Vector: vectorSearch, Fusion: fusion}
+		searchMetrics = newSearchLatencyRecorder(governanceStore, factory.Logger("health.metrics"))
+		search.ObserveSuccess = searchMetrics.Observe
+		if governanceService.SpaceModelsEnabled() {
+			// 1. 每库检索工厂只打开已生效的物理目标。模型授权与密钥均从请求时的治理快照读取。
+			vectorIndexes, err := opensearch.NewShadowVectorIndexes(opensearchConnection(), vectorFactories)
+			if err != nil {
+				return safeStartupError("初始化知识库向量索引工厂", err)
+			}
+			search.VectorFactory = retrieval.BoundVectorSearch{Indexes: vectorIndexes}
+			publisher.VectorFactory = vectorIndexes
+			documents.VectorFactory = vectorIndexes
+			cleanup.VectorFactory = vectorIndexes
+			chunkProjector.VectorFactory = vectorIndexes
+			metadataProjector.VectorFactory = vectorIndexes
+			embeddingWorker, err = governance.NewEmbeddingBackfillWorker(governanceService, vectorIndexes, factory.Logger("embedding.rebuild"))
+			if err != nil {
+				return safeStartupError("初始化知识库向量重建", err)
+			}
+			documents.EmbeddingRebuildEnabled = true
+			search.Reranker, err = retrieval.NewSearchRerankEngine()
+			if err != nil {
+				return safeStartupError("初始化知识库重排策略", err)
+			}
+		}
 		if vectorIndex != nil {
 			documents.VectorRestoreTarget = vectorIndex.Destination()
 			documents.VectorProfileHash = vectorIndex.ProfileHash()
@@ -277,6 +340,36 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		if err != nil {
 			return safeStartupError("初始化只读 MCP 服务", err)
 		}
+	}
+	deletionWorker = &governance.DocumentDeletionWorker{Auth: governanceService, Objects: documents.Objects, Logger: factory.Logger("documents.deletion")}
+	graphWorker, neo4jCheck, graphReports, err := configureGraphProjection(ctx, governanceService, publisher != nil, factory.Logger("graph.worker"))
+	if err != nil {
+		return err
+	}
+	if graphWorker != nil {
+		documents.GraphProjectionEnabled = true
+		reports = append(reports, graphReports)
+	}
+	graphRead, graphReadReports, err := configureGraphRead(ctx, search)
+	if err != nil {
+		return err
+	}
+	if graphRead != nil {
+		search.Graph = graphRead
+		reports = append(reports, graphReadReports)
+		writeCheck := neo4jCheck
+		neo4jCheck = func(ctx context.Context) (string, error) {
+			if writeCheck != nil {
+				if _, err := writeCheck(ctx); err != nil {
+					return "", err
+				}
+			}
+			return "", graphRead.Check(ctx)
+		}
+	}
+	mcpTools := append([]string(nil), governance.MCPReadOnlyTools...)
+	if graphRead != nil {
+		mcpTools = append(mcpTools, governance.MCPToolQueryGraph)
 	}
 	redis := asynq.RedisClientOpt{Addr: os.Getenv("KNOWLEDGE_REDIS_ADDR"), DB: redisDB,
 		Username: os.Getenv("KNOWLEDGE_REDIS_USER"), Password: os.Getenv("KNOWLEDGE_REDIS_PASSWORD"), TLSConfig: redisTLSConfig}
@@ -298,8 +391,13 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	worker := ingest.Worker{Repo: repository, Objects: objects, Parser: grpcParser, Chunker: chunker, Logger: workerLogger}
 	documentWorker := governance.DocumentWorker{Service: documents, Parser: grpcParser, Resolver: parserRouter, Chunker: chunker, Logger: factory.Logger("documents.worker")}
 	queueNames := []string{"knowledge-ingest", governance.DocumentQueue}
-	if publisher != nil {
+	if publisher != nil || deletionWorker != nil {
 		queueNames = append(queueNames, governance.PublicationQueue)
+	}
+	workerConcurrency := 2
+	if graphWorker != nil {
+		queueNames = append(queueNames, governance.GraphProjectionQueue)
+		workerConcurrency++
 	}
 	// 3.2 健康观察使用独立短超时连接，不改变生产队列客户端的读写预算。
 	healthRedis := redis
@@ -326,7 +424,15 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 			return "", nil
 		}
 	}
+	metricsLogger := factory.Logger("health.metrics")
 	healthStatus := healthcheck.NewReporter(healthcheck.Dependencies{
+		Metrics: func(ctx context.Context, at time.Time) (healthcheck.Metrics, error) {
+			metrics, err := governanceStore.HealthMetrics(ctx, at, mcpRuntime != nil)
+			if err != nil {
+				metricsLogger.Warn("平台运行统计暂不可读", "event", "health.metrics_read_failed", "cause_type", fmt.Sprintf("%T", err))
+			}
+			return metrics, err
+		},
 		Postgres: func(ctx context.Context) (string, error) {
 			sqlDB, err := database.DB()
 			if err != nil {
@@ -355,12 +461,20 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 			return "", nil
 		},
 		OpenSearch:  openSearchCheck,
+		Neo4j:       neo4jCheck,
 		ParserLight: func(ctx context.Context) (string, error) { return "", grpcParser.Check(ctx) },
+		ParserHeavySnapshot: func() healthcheck.Component {
+			if sandboxHealthProbe == nil {
+				return healthcheck.Component{Name: "parser_heavy", Status: "unknown", Message: "未配置独立重型解析节点"}
+			}
+			return sandboxHealthProbe.Snapshot()
+		},
 		WorkerReady: workerReady.Load,
 		Inspector:   inspector,
 		QueueNames:  queueNames,
 	})
 	runtimeConfig := httpapi.RuntimeConfig{
+		CredentialEncryptionConfigured: credentialVault != nil,
 		Upload: httpapi.RuntimeUploadConfig{
 			MaxFileBytes:         documents.FileLimit(),
 			LegacyMaxFileBytes:   ingest.LegacyMaxFileBytes,
@@ -391,9 +505,9 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 			VectorEnabled:     vectorIndex != nil,
 			VectorIndex:       os.Getenv("KNOWLEDGE_OPENSEARCH_VECTOR_INDEX"),
 			VectorProfileHash: vectorProfileHash,
-			GraphEnabled:      false,
+			GraphEnabled:      graphRead != nil,
 		},
-		MCP: httpapi.RuntimeMCPConfig{Configured: mcpRuntime != nil, EndpointURL: "/mcp", Tools: append([]string(nil), governance.MCPReadOnlyTools...),
+		MCP: httpapi.RuntimeMCPConfig{Configured: mcpRuntime != nil, EndpointURL: "/mcp", Tools: mcpTools,
 			MaxRateLimitPerMinute: governance.MCPMaxRateLimit, MaxResponseTokens: governance.MCPMaxResponseTokens},
 		ObjectStorage: httpapi.RuntimeObjectStorageConfig{
 			Configured: true,
@@ -402,7 +516,7 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 			Region:     os.Getenv("KNOWLEDGE_S3_REGION"),
 		},
 		Queue: httpapi.RuntimeQueueConfig{
-			Concurrency: 2,
+			Concurrency: workerConcurrency,
 			Names:       queueNames,
 		},
 	}
@@ -425,13 +539,16 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	}
 	// 4. 发布默认关闭；仅运维明确指定且验证通过的物理索引才启用。
 	queues := map[string]int{"knowledge-ingest": 1, governance.DocumentQueue: 1}
-	if publisher != nil {
+	if publisher != nil || deletionWorker != nil {
 		queues[governance.PublicationQueue] = 1
 	}
 	tasks := asynq.NewServer(redis, asynq.Config{
 		Concurrency: 2, Queues: queues, ShutdownTimeout: 30 * time.Second,
 		Logger: queueLogger{factory.Logger("queue")}, ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, err error) {
-			if task.Type() == governance.PublicationTask || task.Type() == governance.WithdrawalCleanupTask || task.Type() == governance.ChunkProjectionTask {
+			if task.Type() == governance.EmbeddingBackfillTask || task.Type() == governance.EmbeddingActivationTask {
+				return
+			}
+			if task.Type() == governance.PublicationTask || task.Type() == governance.WithdrawalCleanupTask || task.Type() == governance.ChunkProjectionTask || task.Type() == governance.DocumentMetadataProjectionTask || task.Type() == governance.DocumentDeletionTask {
 				factory.Logger("publication.queue").Warn("发布队列任务未完成", "event", "publication.queue_failed", "cause_type", fmt.Sprintf("%T", err))
 				return
 			}
@@ -449,7 +566,13 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		mux.HandleFunc(governance.PublicationTask, publisher.Handle)
 		mux.HandleFunc(governance.WithdrawalCleanupTask, cleanup.Handle)
 		mux.HandleFunc(governance.ChunkProjectionTask, chunkProjector.Handle)
+		mux.HandleFunc(governance.DocumentMetadataProjectionTask, metadataProjector.Handle)
 	}
+	if embeddingWorker != nil {
+		mux.HandleFunc(governance.EmbeddingBackfillTask, embeddingWorker.Handle)
+		mux.HandleFunc(governance.EmbeddingActivationTask, embeddingWorker.Activate)
+	}
+	mux.HandleFunc(governance.DocumentDeletionTask, deletionWorker.Handle)
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return safeStartupError("绑定 HTTP 监听地址", err)
@@ -458,11 +581,18 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err := tasks.Start(mux); err != nil {
 		return safeStartupError("启动入库队列", err)
 	}
+	defer tasks.Shutdown()
+	// 4.1 图谱抽取使用独立并发池，耗时模型调用不占用文档发布或解析槽位。
+	if graphWorker != nil {
+		graphTasks := asynq.NewServer(redis, asynq.Config{Concurrency: 1, Queues: map[string]int{governance.GraphProjectionQueue: 1},
+			ShutdownTimeout: 30 * time.Second, Logger: queueLogger{factory.Logger("graph.queue")}})
+		if err := graphTasks.Start(asynq.HandlerFunc(graphWorker.Handle)); err != nil {
+			return safeStartupError("启动图谱队列", err)
+		}
+		defer graphTasks.Shutdown()
+	}
 	workerReady.Store(true)
-	defer func() {
-		workerReady.Store(false)
-		tasks.Shutdown()
-	}()
+	defer workerReady.Store(false)
 	dispatcherContext, stopDispatcher := context.WithCancel(ctx)
 	stopped := make(chan struct{})
 	go func() {
@@ -470,6 +600,23 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		repository.Dispatch(dispatcherContext, queue, factory.Logger("ingest.dispatcher"))
 	}()
 	defer func() { stopDispatcher(); <-stopped }()
+	if searchMetrics != nil {
+		metricsStopped := make(chan struct{})
+		go func() {
+			defer close(metricsStopped)
+			searchMetrics.Run(dispatcherContext)
+		}()
+		defer func() { stopDispatcher(); <-metricsStopped }()
+	}
+	if sandboxHealthProbe != nil {
+		// 4.2 探针与其他后台任务共用生命周期，退出时等待当前有界检查结束。
+		probeStopped := make(chan struct{})
+		go func() {
+			defer close(probeStopped)
+			sandboxHealthProbe.Run(dispatcherContext)
+		}()
+		defer func() { stopDispatcher(); <-probeStopped }()
+	}
 	observeStopped := make(chan struct{})
 	go func() {
 		defer close(observeStopped)
@@ -488,6 +635,22 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		documents.SweepUploads(dispatcherContext, governanceStore, factory.Logger("documents.uploads"))
 	}()
 	defer func() { stopDispatcher(); <-uploadStopped }()
+	if embeddingWorker != nil {
+		embeddingStopped := make(chan struct{})
+		go func() {
+			defer close(embeddingStopped)
+			embeddingWorker.Dispatch(dispatcherContext, governanceStore, queue)
+		}()
+		defer func() { stopDispatcher(); <-embeddingStopped }()
+	}
+	if graphWorker != nil {
+		graphStopped := make(chan struct{})
+		go func() {
+			defer close(graphStopped)
+			graphWorker.Dispatch(dispatcherContext, governanceStore, queue)
+		}()
+		defer func() { stopDispatcher(); <-graphStopped }()
+	}
 	if publisher != nil {
 		publicationStopped := make(chan struct{})
 		go func() {
@@ -504,7 +667,19 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		chunkStopped := make(chan struct{})
 		go func() { defer close(chunkStopped); chunkProjector.Dispatch(dispatcherContext, governanceStore, queue) }()
 		defer func() { stopDispatcher(); <-chunkStopped }()
+		metadataStopped := make(chan struct{})
+		go func() {
+			defer close(metadataStopped)
+			metadataProjector.Dispatch(dispatcherContext, governanceStore, queue)
+		}()
+		defer func() { stopDispatcher(); <-metadataStopped }()
 	}
+	deletionStopped := make(chan struct{})
+	go func() {
+		defer close(deletionStopped)
+		deletionWorker.Dispatch(dispatcherContext, governanceStore, queue)
+	}()
+	defer func() { stopDispatcher(); <-deletionStopped }()
 
 	api := ingest.API{Repo: repository, Objects: objects, Token: apiToken, SpaceID: spaceID, KnowledgeBaseID: libraryID, Logger: factory.Logger("ingest.http")}
 	api.Register(routes)
@@ -556,24 +731,25 @@ func configurePublisher(ctx context.Context) (retrieval.BM25Channel, func() []re
 	return sink, factories.BM25.Reports, err
 }
 
-// configureVector 校验向量物理索引及完整 Profile，不创建或接管既有生产索引。
-func configureVector(ctx context.Context, profile opensearch.VectorProfile, embedder modelprovider.EmbeddingProvider) (opensearch.VectorChannel, func() []registry.Report, error) {
+// configureVector 根据启动上下文、共享工厂、部署级 Profile 和模型端口校验并返回物理索引，不创建索引。
+func configureVector(ctx context.Context, factories *registry.Registry[opensearch.VectorConfig, opensearch.VectorChannel], profile embeddingprofile.Profile, embedder modelprovider.EmbeddingProvider) (opensearch.VectorChannel, error) {
 	// 1. 物理目标必须按 Profile 哈希命名，完整 mapping 由 OpenSearch 明确预建。
 	hash, err := profile.Hash()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	indexName := getEnv("KNOWLEDGE_OPENSEARCH_VECTOR_INDEX", "vec_chunks_"+hash)
-	cfg := opensearch.VectorConfig{Index: opensearch.Config{Endpoint: os.Getenv("KNOWLEDGE_OPENSEARCH_URL"), Index: indexName,
-		Username: os.Getenv("KNOWLEDGE_OPENSEARCH_USER"), Password: os.Getenv("KNOWLEDGE_OPENSEARCH_PASSWORD")}, Profile: profile, Embedder: embedder}
-	factories, err := retrieval.NewChannelFactories()
-	if err != nil {
-		return nil, nil, err
-	}
+	index := opensearchConnection()
+	index.Index = indexName
+	cfg := opensearch.VectorConfig{Index: index, Profile: profile, Embedder: embedder}
 	connect, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	channel, err := factories.Vector.Build(connect, opensearch.VectorOpenSearch, cfg)
-	return channel, factories.Vector.Reports, err
+	return factories.Build(connect, opensearch.VectorOpenSearch, cfg)
+}
+
+func opensearchConnection() opensearch.Config {
+	return opensearch.Config{Endpoint: os.Getenv("KNOWLEDGE_OPENSEARCH_URL"), Username: os.Getenv("KNOWLEDGE_OPENSEARCH_USER"),
+		Password: os.Getenv("KNOWLEDGE_OPENSEARCH_PASSWORD")}
 }
 
 type embeddingGate struct {
@@ -591,7 +767,7 @@ func (g embeddingGate) Authorize(_ context.Context, binding modelruntime.Binding
 }
 
 // embeddingSettingsFromEnv 解析可选的受控 OpenAI-compatible Embedding 配置；字段必须全部填写或全部留空。
-func embeddingSettingsFromEnv() (opensearch.VectorProfile, modelruntime.Binding, string, bool, error) {
+func embeddingSettingsFromEnv() (embeddingprofile.Profile, modelruntime.Binding, string, bool, error) {
 	keys := []string{"KNOWLEDGE_EMBEDDING_BASE_URL", "KNOWLEDGE_EMBEDDING_MODEL", "KNOWLEDGE_EMBEDDING_MODEL_VERSION", "KNOWLEDGE_EMBEDDING_DIMENSIONS", "KNOWLEDGE_EMBEDDING_API_KEY"}
 	values := make([]string, len(keys))
 	configured := 0
@@ -602,23 +778,70 @@ func embeddingSettingsFromEnv() (opensearch.VectorProfile, modelruntime.Binding,
 		}
 	}
 	if configured == 0 {
-		return opensearch.VectorProfile{}, modelruntime.Binding{}, "", false, nil
+		return embeddingprofile.Profile{}, modelruntime.Binding{}, "", false, nil
 	}
 	if configured != len(keys) {
-		return opensearch.VectorProfile{}, modelruntime.Binding{}, "", false, errors.New("Embedding 配置必须完整提供 Base URL、模型、版本、维度和 API Key")
+		return embeddingprofile.Profile{}, modelruntime.Binding{}, "", false, errors.New("Embedding 配置必须完整提供 Base URL、模型、版本、维度和 API Key")
 	}
 	dimensions, err := strconv.Atoi(values[3])
-	if err != nil || dimensions < 1 || dimensions > 4096 {
-		return opensearch.VectorProfile{}, modelruntime.Binding{}, "", false, errors.New("KNOWLEDGE_EMBEDDING_DIMENSIONS 必须为 1–4096 的整数")
+	if err != nil || dimensions < 1 || dimensions > embeddingprofile.MaxDimensions {
+		return embeddingprofile.Profile{}, modelruntime.Binding{}, "", false, errors.New("KNOWLEDGE_EMBEDDING_DIMENSIONS 必须为 1–4096 的整数")
 	}
 	base := strings.TrimSuffix(values[0], "/")
-	profile := opensearch.VectorProfile{Provider: modelprovider.OpenAIEmbeddings, Endpoint: base + "#deployment-v1", Model: values[1], ModelVersion: values[2],
-		Preprocessing: "index_prefix+chunk_text_v1", Dimensions: dimensions, Distance: "cosinesimil", Normalization: "unit_l2"}
+	profile := embeddingprofile.Profile{Provider: modelprovider.OpenAIEmbeddings, Endpoint: base + "#deployment-v1", Model: values[1], ModelVersion: values[2],
+		Preprocessing: embeddingprofile.ChunkTextV1, Dimensions: dimensions, Distance: "cosinesimil", Normalization: "unit_l2"}
 	endpointDigest := sha256.Sum256([]byte(base))
 	endpointID := hex.EncodeToString(endpointDigest[:16])
 	binding := modelruntime.Binding{SpaceID: "platform", EndpointID: endpointID, Version: 1, CredentialID: "deployment_embedding_key",
 		Adapter: modelprovider.OpenAIEmbeddings, BaseURL: base, Model: values[1], Dimensions: dimensions}
 	return profile, binding, values[4], true, nil
+}
+
+// credentialVaultFromEnv 解析可选的版本化 KEK 密钥环；两项必须同时配置，且错误不回显密钥内容。
+func credentialVaultFromEnv() (*credentialcrypt.Vault, error) {
+	version := strings.TrimSpace(os.Getenv("KNOWLEDGE_CREDENTIAL_KEK_CURRENT"))
+	inlineKeyring := os.Getenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON")
+	keyringFile := strings.TrimSpace(os.Getenv("KNOWLEDGE_CREDENTIAL_KEKS_FILE"))
+	if inlineKeyring != "" && keyringFile != "" {
+		_ = os.Unsetenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON")
+		return nil, errors.New("凭证加密配置冲突，JSON 值与密钥文件路径只能设置其中一个")
+	}
+	hasInline := strings.TrimSpace(inlineKeyring) != ""
+	if version == "" && !hasInline && keyringFile == "" {
+		return nil, nil
+	}
+	if version == "" || (!hasInline && keyringFile == "") {
+		_ = os.Unsetenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON")
+		return nil, errors.New("凭证加密配置不完整，当前 KEK 版本与 KEK JSON 密钥环必须同时设置")
+	}
+	var keyring []byte
+	if hasInline {
+		// 1. 将内联配置复制到可覆写字节，随后从当前进程环境移除原变量。
+		if len(inlineKeyring) > credentialcrypt.MaxKeyringJSON {
+			_ = os.Unsetenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON")
+			return nil, errors.New("凭证加密密钥环超过大小限制")
+		}
+		keyring = []byte(inlineKeyring)
+		_ = os.Unsetenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON")
+	} else {
+		// 2. 支持容器 secret 文件；读取时最多接受上限加一个探测字节。
+		file, err := os.Open(keyringFile)
+		if err != nil {
+			return nil, errors.New("无法读取凭证加密密钥文件")
+		}
+		keyring, err = io.ReadAll(io.LimitReader(file, credentialcrypt.MaxKeyringJSON+1))
+		closeErr := file.Close()
+		if err != nil || closeErr != nil || len(keyring) > credentialcrypt.MaxKeyringJSON {
+			credentialcrypt.Erase(keyring)
+			return nil, errors.New("凭证加密密钥文件读取失败或超过大小限制")
+		}
+	}
+	defer credentialcrypt.Erase(keyring)
+	vault, err := credentialcrypt.ParseKeyringBytes(version, bytes.TrimSpace(keyring))
+	if err != nil {
+		return nil, errors.New("凭证加密密钥环格式或版本无效")
+	}
+	return vault, nil
 }
 
 func safeStartupError(step string, err error) error {

@@ -34,6 +34,8 @@ type handler struct {
 	runtime     RuntimeConfig
 	searchSlots chan struct{}
 	uploadSlots chan struct{}
+	pdfSlots    chan struct{} // 有界 PDF 预览并发，保护对象读取及解析服务。
+	modelSlots  chan struct{} // 仅限制需要联网的凭证合成验证。
 	logger      *slog.Logger
 	origin      string
 	secure      bool
@@ -75,6 +77,8 @@ func register(router *gin.Engine, s *governance.Service, origin string, logger *
 	}
 	h := &handler{service: s, health: health, logger: logger, origin: origin, secure: u.Scheme == "https", runtime: runtimeConfigDefaults(runtime, docs, search, parserControllers), limit: rate.NewLimiter(1, 12), slots: make(chan struct{}, 4)}
 	h.documents, h.uploadSlots = docs, make(chan struct{}, 4)
+	h.pdfSlots = make(chan struct{}, 2)
+	h.modelSlots = make(chan struct{}, 4)
 	h.search, h.searchSlots = search, make(chan struct{}, 8)
 	if len(parserControllers) > 0 {
 		h.parser = parserControllers[0]
@@ -89,6 +93,7 @@ func register(router *gin.Engine, s *governance.Service, origin string, logger *
 	api.POST("/invitations/:token/accept", h.accept)
 	api.PATCH("/me", h.updateMe)
 	api.POST("/me/password", h.changePassword)
+	h.registerAPITokens(api)
 	httpserver.Read(api, "/admin/spaces", h.listSpaces)
 	api.POST("/admin/spaces", h.createSpace)
 	api.PATCH("/admin/spaces/:space", h.updateAdminSpace)
@@ -96,6 +101,10 @@ func register(router *gin.Engine, s *governance.Service, origin string, logger *
 	httpserver.Read(api, "/admin/users", h.listAdminUsers)
 	api.POST("/admin/users/invitations", h.inviteAdminUser)
 	api.PATCH("/admin/users/:user", h.updateAdminUser)
+	h.registerAdminModelEndpoints(api)
+	if h.service.SpaceModelsEnabled() {
+		h.registerSpaceModels(api)
+	}
 	httpserver.Read(api, "/spaces/:space", h.space)
 	httpserver.Read(api, "/spaces/:space/overview", h.overview)
 	h.registerMembers(api)
@@ -141,6 +150,8 @@ func (h *handler) scope(c *gin.Context) {
 		timeout = 55 * time.Second
 	} else if strings.HasSuffix(c.FullPath(), "/documents/url") {
 		timeout = 50 * time.Second
+	} else if strings.HasSuffix(c.FullPath(), "/documents/text") {
+		timeout = 25 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
@@ -149,14 +160,38 @@ func (h *handler) scope(c *gin.Context) {
 		clientIP = host
 	}
 	ctx = governance.WithAuditRequestMetadata(ctx, clientIP, c.Request.UserAgent())
+	// 1. Bearer 管理 Token 在请求入口解析并绑定审计主体；Cookie 与 Bearer 并存时拒绝歧义身份。
+	bearer := bearerSecret(c.Request)
+	if c.Request.URL.Path != "/api/v1/auth/login" && governance.IsAPITokenSecret(sessionCookieSecret(c.Request)) {
+		h.fail(c.Writer, c.Request, governance.ErrUnauthenticated)
+		return
+	}
+	if bearer != "" && c.Request.URL.Path != "/api/v1/auth/login" {
+		if sessionCookieSecret(c.Request) != "" {
+			h.fail(c.Writer, c.Request, governance.ErrValidation)
+			return
+		}
+		identity, err := h.service.Identity(ctx, bearer)
+		if err != nil || identity.AuthMethod != governance.AuthMethodAPIToken {
+			if err == nil {
+				err = governance.ErrUnauthenticated
+			}
+			h.fail(c.Writer, c.Request, err)
+			return
+		}
+		ctx = governance.WithAuditIdentity(ctx, identity)
+	}
 	c.Request = c.Request.WithContext(ctx)
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Next()
 }
 
-// originGuard 拒绝非同源写请求，不改变只读请求的处理流程。
+// originGuard 拒绝跨源浏览器写请求；无 Origin 的服务端 Bearer 请求由 Token 鉴权保护。
 func (h *handler) originGuard(c *gin.Context) {
 	if isWrite(c.Request) && c.Request.Header.Get("Origin") != h.origin {
+		if c.Request.Header.Get("Origin") == "" && bearerSecret(c.Request) != "" && sessionCookieSecret(c.Request) == "" {
+			return
+		}
 		c.Abort()
 		h.fail(c.Writer, c.Request, governance.ErrForbidden)
 	}
@@ -165,7 +200,7 @@ func (h *handler) originGuard(c *gin.Context) {
 // csrfGuard 校验带会话的写请求，失败时停止处理并返回安全错误。
 func (h *handler) csrfGuard(c *gin.Context) {
 	r := c.Request
-	if secret := cookieSecret(r); isWrite(r) && secret != "" && !csrfMatches(r, secret) {
+	if secret := sessionCookieSecret(r); isWrite(r) && secret != "" && !csrfMatches(r, secret) {
 		c.Abort()
 		h.fail(c.Writer, r, governance.ErrForbidden)
 	}
@@ -189,10 +224,10 @@ func (h *handler) login(c *gin.Context) {
 	}
 	// 2. 下发受保护的会话 Cookie，并返回账号和可用空间。
 	h.setSession(w, result.Secret)
-	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured))
+	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured, h.documents != nil && h.documents.MetadataFilteringEnabled, h.service.SpaceModelsEnabled()))
 }
 
-// me 接收会话 Cookie，返回有效账号、空间成员关系和 CSRF 令牌。
+// me 接收浏览器会话 Cookie 或管理 API Bearer Token，返回有效账号、空间成员关系和适用的 CSRF 令牌。
 func (h *handler) me(c *gin.Context) {
 	w, r := c.Writer, c.Request
 	result, err := h.service.Identity(r.Context(), cookieSecret(r))
@@ -200,7 +235,7 @@ func (h *handler) me(c *gin.Context) {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured))
+	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured, h.documents != nil && h.documents.MetadataFilteringEnabled, h.service.SpaceModelsEnabled()))
 }
 
 // updateMe 接收新的显示名称；成功返回当前用户摘要，邮箱和平台权限保持不变。
@@ -211,14 +246,14 @@ func (h *handler) updateMe(c *gin.Context) {
 	if !h.decode(w, r, &in) {
 		return
 	}
-	identity, err := h.service.UpdateProfile(r.Context(), cookieSecret(r), requestID(r), governance.ProfileMutation{DisplayName: in.DisplayName})
+	identity, err := h.service.UpdateProfile(r.Context(), sessionCookieSecret(r), requestID(r), governance.ProfileMutation{DisplayName: in.DisplayName})
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 
 	// 2. 使用认证接口相同的用户视图格式返回已持久化资料，不暴露凭证摘要。
-	writeJSON(w, 200, meDTO(identity, h.documents != nil, h.search != nil, h.runtime.MCP.Configured).User)
+	writeJSON(w, 200, meDTO(identity, h.documents != nil, h.search != nil, h.runtime.MCP.Configured, h.documents != nil && h.documents.MetadataFilteringEnabled, h.service.SpaceModelsEnabled()).User)
 }
 
 // changePassword 接收当前密码和新密码；成功保留当前会话、撤销其他设备会话并返回 204。
@@ -229,7 +264,7 @@ func (h *handler) changePassword(c *gin.Context) {
 	if !h.decode(w, r, &in) {
 		return
 	}
-	if err := h.service.ChangePassword(r.Context(), cookieSecret(r), requestID(r), in.CurrentPassword, in.NewPassword); err != nil {
+	if err := h.service.ChangePassword(r.Context(), sessionCookieSecret(r), requestID(r), in.CurrentPassword, in.NewPassword); err != nil {
 		h.fail(w, r, err)
 		return
 	}
@@ -241,7 +276,11 @@ func (h *handler) changePassword(c *gin.Context) {
 // logout 接收会话 Cookie，无请求体；退出后清除 Cookie 并返回 204。
 func (h *handler) logout(c *gin.Context) {
 	w, r := c.Writer, c.Request
-	if err := h.service.Logout(r.Context(), cookieSecret(r)); err != nil {
+	if bearerSecret(r) != "" && sessionCookieSecret(r) == "" {
+		h.fail(w, r, governance.ErrForbidden)
+		return
+	}
+	if err := h.service.Logout(r.Context(), sessionCookieSecret(r)); err != nil {
 		h.fail(w, r, err)
 		return
 	}
@@ -263,19 +302,23 @@ func (h *handler) invitation(c *gin.Context) {
 // accept 核销路径中的邀请令牌，新账号须提供昵称与密码；成功返回 Me 和会话 Cookie。
 func (h *handler) accept(c *gin.Context) {
 	w, r := c.Writer, c.Request
+	if bearerSecret(r) != "" {
+		h.fail(w, r, governance.ErrForbidden)
+		return
+	}
 	// 1. 限制输入和认证并发；核销和成员写入由应用层在同一事务执行。
 	var in acceptRequest
 	if !h.decode(w, r, &in) || !h.reserveAuth(w, r) {
 		return
 	}
 	defer h.releaseAuth()
-	result, err := h.service.Accept(r.Context(), c.Param("token"), cookieSecret(r), requestID(r), in.DisplayName, in.Password)
+	result, err := h.service.Accept(r.Context(), c.Param("token"), sessionCookieSecret(r), requestID(r), in.DisplayName, in.Password)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	h.setSession(w, result.Secret)
-	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured))
+	writeJSON(w, 200, meDTO(result, h.documents != nil, h.search != nil, h.runtime.MCP.Configured, h.documents != nil && h.documents.MetadataFilteringEnabled, h.service.SpaceModelsEnabled()))
 }
 
 // createSpace 接收空间名称、描述及首位 Owner 邮箱；仅平台管理员可创建并得到 201 和邀请链接。
@@ -375,12 +418,20 @@ func (h *handler) capabilities(c *gin.Context) {
 		"reparse": false, "withdraw": false, "restore": false, "retry": false,
 		"cancel": false, "chunk_edit": false, "chunk_toggle": false, "ir_preview": false,
 		"pdf_preview": false, "batches": false, "metadata_schema": false, "search": false,
-		"rerank": false, "graph": false, "mcp_tokens": h.runtime.MCP.Configured, "byok": false,
+		"rerank": false, "graph": false, "mcp_tokens": h.runtime.MCP.Configured, "byok": false, "embedding_rebuild": false,
 		"audit": true, "password_reset": false, "invite_email": false,
 	}
 	// 2. 搜索及 URL 抓取仅在对应服务和适配器真实装配时开放。
 	features["search"] = h.search != nil
+	features["metadata_schema"] = h.documents != nil && h.documents.MetadataFilteringEnabled && h.search != nil
 	features["url_import"] = h.documents != nil && h.documents.URLFetcher != nil
+	features["pdf_preview"] = h.documents != nil && h.documents.PDFRenderer != nil
+	features["byok"] = h.service != nil && h.service.SpaceModelsEnabled()
+	features["rerank"] = h.search != nil && h.search.Reranker != nil && features["byok"]
+	features["embedding_rebuild"] = h.embeddingRebuildEnabled()
+	features["graph_projection"] = h.graphProjectionEnabled()
+	features["graph_query"] = h.search != nil && h.search.Graph != nil
+	features["graph_browse"] = h.graphBrowseEnabled()
 	var urlMaxBytes, urlHTMLBytes int64
 	if features["url_import"] {
 		urlMaxBytes, urlHTMLBytes = h.documents.FileLimit(), h.documents.URLHTMLBytes
@@ -388,11 +439,16 @@ func (h *handler) capabilities(c *gin.Context) {
 	upload := map[string]any{"max_file_bytes": 0, "allowed_extensions": []string{}, "max_files_per_batch": 0, "max_concurrent_uploads": 0}
 	if h.documents != nil {
 		features["upload"], features["ir_preview"], features["retry"] = true, true, true
+		features["text_import"] = true
 		features["versions"], features["withdraw"] = true, true
 		features["reparse"], features["batches"] = true, true
 		features["chunk_edit"], features["chunk_toggle"] = true, true
 		features["restore"] = h.documents.RestoreTarget != ""
 		upload = h.documentUploadCaps()
+	}
+	textMaxChars := 0
+	if features["text_import"] {
+		textMaxChars = governance.MaxTextImportChars
 	}
 	// 3. 响应完整的能力矩阵及已启用功能的限制，供前端按真实后端状态渲染。
 	writeJSON(c.Writer, 200, map[string]any{
@@ -400,10 +456,24 @@ func (h *handler) capabilities(c *gin.Context) {
 		"password_policy": map[string]int{"min_length": governance.MinPasswordLength, "require_classes": governance.PasswordClasses},
 		"features":        features,
 		"upload":          upload,
-		"text_import":     map[string]int{"max_chars": 0}, "url_import": map[string]any{"enabled": features["url_import"], "max_bytes": urlMaxBytes, "max_html_bytes": urlHTMLBytes, "max_url_length": governance.MaxImportURLLength},
-		"metadata": map[string]int{"max_fields_per_kb": 0, "max_attrs_per_doc": 0, "max_value_length": 64, "max_tags_per_doc": 30},
+		"text_import":     map[string]int{"max_chars": textMaxChars}, "url_import": map[string]any{"enabled": features["url_import"], "max_bytes": urlMaxBytes, "max_html_bytes": urlHTMLBytes, "max_url_length": governance.MaxImportURLLength},
+		"metadata": map[string]int{"max_fields_per_kb": metadataFieldsLimit(features["metadata_schema"]), "max_attrs_per_doc": metadataAttrsLimit(features["metadata_schema"]), "max_value_length": governance.MaxMetadataValueLength, "max_tags_per_doc": 30},
 		"mcp":      map[string]any{"tools": h.runtime.MCP.Tools, "endpoint_url": h.runtime.MCP.EndpointURL, "max_rate_limit_per_minute": h.runtime.MCP.MaxRateLimitPerMinute, "max_response_tokens": h.runtime.MCP.MaxResponseTokens},
 	})
+}
+
+func metadataFieldsLimit(enabled bool) int {
+	if !enabled {
+		return 0
+	}
+	return governance.MaxMetadataFieldsPerKB
+}
+
+func metadataAttrsLimit(enabled bool) int {
+	if !enabled {
+		return 0
+	}
+	return governance.MaxMetadataAttributesPerDocument
 }
 
 func (h *handler) issuedDTO(i governance.Invite) invitationResult {
@@ -452,11 +522,33 @@ func (h *handler) setSession(w http.ResponseWriter, secret string) {
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: secret, Path: "/api/v1", MaxAge: maxAge, HttpOnly: true, Secure: h.secure, SameSite: http.SameSiteLaxMode})
 }
 
+// cookieSecret 优先读取浏览器 Cookie；没有 Cookie 时读取 Authorization Bearer 管理 Token。
 func cookieSecret(r *http.Request) string {
+	if secret := sessionCookieSecret(r); secret != "" {
+		return secret
+	}
+	return bearerSecret(r)
+}
+
+// sessionCookieSecret 仅提取浏览器会话 Cookie；凭证管理接口使用它拒绝 Bearer Token 自我提权。
+func sessionCookieSecret(r *http.Request) string {
 	if cookie, err := r.Cookie(sessionCookie); err == nil {
 		return cookie.Value
 	}
 	return ""
+}
+
+// bearerSecret 仅接受单段 Bearer Authorization 值，不接受空白或多段凭证。
+func bearerSecret(r *http.Request) string {
+	value := r.Header.Get("Authorization")
+	if len(value) < len("Bearer ") || !strings.EqualFold(value[:len("Bearer ")], "Bearer ") {
+		return ""
+	}
+	secret := value[len("Bearer "):]
+	if secret == "" || strings.TrimSpace(secret) != secret || strings.ContainsAny(secret, " \t\r\n") {
+		return ""
+	}
+	return secret
 }
 
 func csrfMatches(r *http.Request, secret string) bool {
@@ -474,6 +566,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	var inUse governance.CredentialInUseError
+	if errors.As(err, &inUse) {
+		writeJSON(w, http.StatusConflict, errorBody{Error: apiError{Code: governance.ErrCredentialInUse.Error(),
+			Message: "凭证仍被知识库使用，请先解除绑定", RequestID: requestID(r), Details: map[string]any{"bindings": inUse.Bindings}}})
+		return
+	}
 	var ownerTransfer governance.OwnerTransferRequiredError
 	if errors.As(err, &ownerTransfer) {
 		writeJSON(w, 409, errorBody{Error: apiError{Code: governance.ErrOwnerTransfer.Error(), Message: "停用该账号前，必须先转让其负责的活动空间所有权", RequestID: requestID(r), Details: map[string]any{"spaces": ownerTransfer.Spaces}}})
@@ -533,16 +631,29 @@ var publicErrors = []struct {
 	{governance.ErrAlreadyMember, 409, "该用户已是当前空间成员"},
 	{governance.ErrInvitePending, 409, "该邮箱已有待接受邀请，可在邀请列表重发"},
 	{governance.ErrNameTaken, 409, "该空间下已存在同名知识库"},
+	{governance.ErrMetadataSchemaStale, 409, "元数据字段定义已被其他管理员修改，请刷新后重试"},
+	{governance.ErrDocumentMetadataStale, 409, "文档元数据已被其他成员修改，请刷新后重试"},
+	{governance.ErrModelEndpointName, 409, "平台已存在同名模型端点"},
+	{governance.ErrModelCredentialUnavailable, 501, "平台共享凭证管理尚未接通；请暂不提交共享 API Key"},
+	{governance.ErrEgressNotAuthorized, 403, "请先为当前端点版本和所需用途配置外发授权"},
+	{governance.ErrEndpointNotApproved, 404, "目标模型端点未向此空间开放"},
+	{governance.ErrCredentialInvalid, 422, "模型凭证无效或已吊销"},
+	{governance.ErrModelCredentialStale, 409, "端点版本或凭证已变化，请刷新后重新确认"},
+	{governance.ErrKBSettingsStale, 409, "配置已被修改，请刷新后重试"},
+	{governance.ErrModelCredentialLimit, 409, "本空间的未吊销凭证已达上限，请先吊销闲置凭证"},
+	{governance.ErrModelProbeFailed, 502, "模型连接验证失败，请检查端点与测试模型"},
+	{governance.ErrModelProbeBusy, 429, "模型验证暂时限流，请稍后重试"},
 	{governance.ErrSelfGrant, 409, "为自己授予受限库内容访问权前需要确认"},
 	{governance.ErrDocumentState, 409, "当前版本状态不允许此操作"},
+	{governance.ErrPDFPreviewUnavailable, 503, "PDF 页图暂不可用，可查看结构化文本"},
 	{governance.ErrChunkRevision, 409, "切片已被修改，请刷新后重试"},
 	{governance.ErrChunkReadOnly, 422, "当前切片或版本不允许此操作"},
 	{governance.ErrBatchState, 409, "批次已满、已关闭或尚未处理完毕"},
 	{governance.ErrNoFailedItems, 409, "批次中没有仍可重试的失败项"},
 	{governance.ErrOperationKey, 409, "同一操作键不可用于不同的提交内容"},
 	{governance.ErrSearchScope, 409, "所选检索通道未在知识库启用，或向量 Profile 与索引配置不匹配"},
-	{governance.ErrSearchChanged, 409, "检索期间知识库连续发布，请重试"},
-	{governance.ErrSearchUnavailable, 503, "关键词检索暂时不可用，请稍后重试"},
+	{governance.ErrSearchChanged, 409, "检索期间知识库的发布状态或索引发生变化，请重试"},
+	{governance.ErrSearchUnavailable, 503, "检索暂时不可用，请稍后重试"},
 	{governance.ErrVectorUnavailable, 503, "向量检索尚未配置可用的嵌入模型和物理索引"},
 	{governance.ErrFileFormat, 415, "仅支持 TXT、Markdown、DOCX、XLSX 和文本版 PDF"},
 	{governance.ErrFileSize, 413, "文件超过当前入口允许的大小"},

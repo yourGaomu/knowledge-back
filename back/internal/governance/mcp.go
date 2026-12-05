@@ -167,8 +167,10 @@ func (s *Service) MCPRevokeToken(ctx context.Context, secret, space, id, request
 	return result, err
 }
 
-// ResolveMCPToken 验证 Bearer Token 与当前账号、空间成员关系，供 MCP 每次请求重复调用。
+// ResolveMCPToken 验证 MCP 凭证及签发人当前在所属空间的成员资格。
+// 入参为 MCP 明文凭证。出参为脱敏的活动凭证状态，失效时返回 ErrUnauthenticated。
 func (s *Service) ResolveMCPToken(ctx context.Context, secret string) (MCPToken, error) {
+	// 1. 校验摘要格式，并通过 MCP 专用查询读取账号及空间成员状态。
 	digest, valid := digestSecret(secret)
 	if !valid {
 		return MCPToken{}, ErrUnauthenticated
@@ -177,47 +179,72 @@ func (s *Service) ResolveMCPToken(ctx context.Context, secret string) (MCPToken,
 	if err != nil {
 		return MCPToken{}, ErrUnauthenticated
 	}
-	identity, err := s.Identity(ctx, secret)
+	return token, nil
+}
+
+type mcpReadKey struct{}
+
+// mcpReadScope 绑定当前工具调用的凭证声明，后续读事务复核授权是否改变。
+type mcpReadScope struct {
+	token MCPToken // 通过调用授权的凭证状态及圈定的知识库范围。
+	tool  string   // 本次通过白名单检查的只读工具名称。
+}
+
+func (call mcpReadScope) revalidate(ctx context.Context, r KBReader, digest []byte, space string) (MCPToken, error) {
+	// 1. 拒绝跨空间、失效凭证及调用过程中变更的工具或知识库范围。
+	token, err := r.MCPTokenByDigest(ctx, digest, now())
+	if errors.Is(err, ErrNotFound) {
+		return MCPToken{}, ErrUnauthenticated
+	}
 	if err != nil {
 		return MCPToken{}, err
 	}
-	if identity.User.ID != token.Owner.ID {
-		return MCPToken{}, ErrUnauthenticated
-	}
-	if _, err := membershipFor(identity, token.SpaceID); err != nil {
+	if token.SpaceID != space || !call.matches(token) {
 		return MCPToken{}, ErrForbidden
 	}
 	return token, nil
 }
 
+func (call mcpReadScope) matches(token MCPToken) bool {
+	return token.ID == call.token.ID && token.SpaceID == call.token.SpaceID &&
+		slices.Contains(token.Tools, call.tool) && token.Scope.Mode == call.token.Scope.Mode &&
+		slices.Equal(token.Scope.KBIDs, call.token.Scope.KBIDs)
+}
+
 // AuthorizeMCPCall 在每次工具调用时复核 Token、工具白名单、空间成员和知识库交集。
-func (s *Service) AuthorizeMCPCall(ctx context.Context, secret, tokenID, tool string, kbIDs []string) (MCPToken, error) {
-	// 1. 从 PostgreSQL 实时读取活动凭证；不以 Streamable HTTP 会话缓存授权。
+// 入参为 Bearer 凭证、预期凭证 UUID、工具名和目标库 UUID。出参为限于该工具的只读上下文及脱敏凭证状态。
+func (s *Service) AuthorizeMCPCall(ctx context.Context, secret, tokenID, tool string, kbIDs []string) (context.Context, MCPToken, error) {
+	// 1. 从 PostgreSQL 实时读取活动凭证，不以 Streamable HTTP 会话缓存授权。
 	token, err := s.ResolveMCPToken(ctx, secret)
 	if err != nil {
-		return MCPToken{}, err
+		return ctx, token, err
 	}
 	if token.ID != tokenID || !isMCPReadOnlyTool(tool) || !slices.Contains(token.Tools, tool) {
-		return token, ErrMCPToolForbidden
+		return ctx, token, ErrMCPToolForbidden
+	}
+	if prior, ok := ctx.Value(mcpReadKey{}).(mcpReadScope); ok && (prior.tool != tool || !prior.matches(token)) {
+		return ctx, token, ErrForbidden
 	}
 	if len(kbIDs) > SearchMaxKBs {
-		return token, ErrValidation
+		return ctx, token, ErrValidation
 	}
+	// 2. 将凭证作用域限制在本次调用，再复核目标库的实际内容授权。
+	readCtx := context.WithValue(ctx, mcpReadKey{}, mcpReadScope{token: token, tool: tool})
 	seen := make(map[string]bool, len(kbIDs))
 	for _, id := range kbIDs {
 		id = strings.ToLower(id)
 		if !kbUUID(id) || seen[id] {
-			return token, ErrValidation
+			return ctx, token, ErrValidation
 		}
 		seen[id] = true
 		if token.Scope.Mode == "selected" && !slices.Contains(token.Scope.KBIDs, id) {
-			return token, ErrForbidden
+			return ctx, token, ErrForbidden
 		}
-		if _, err := s.GetKB(ctx, secret, token.SpaceID, id, false); err != nil {
-			return token, err
+		if _, err := s.GetKB(readCtx, secret, token.SpaceID, id, false); err != nil {
+			return ctx, token, err
 		}
 	}
-	return token, nil
+	return readCtx, token, nil
 }
 
 // MCPCallAudit 保存不含用户查询或正文的只读工具调用结果及最小诊断摘要。
@@ -348,7 +375,7 @@ func validateMCPMutation(in MCPTokenMutation, creating bool) error {
 	if in.Scope.Mode == "selected" && len(in.Scope.KBIDs) == 0 {
 		return ErrValidation
 	}
-	if len(in.Tools) == 0 || len(in.Tools) > len(MCPReadOnlyTools) {
+	if len(in.Tools) == 0 || len(in.Tools) > len(MCPReadOnlyTools)+1 {
 		return ErrValidation
 	}
 	seen := make(map[string]bool, len(in.Tools))
@@ -401,6 +428,9 @@ func validateMCPTokenScope(ctx context.Context, r KBReader, space string, actor 
 }
 
 func isMCPReadOnlyTool(tool string) bool {
+	if tool == MCPToolQueryGraph {
+		return true
+	}
 	for _, allowed := range MCPReadOnlyTools {
 		if tool == allowed {
 			return true

@@ -98,6 +98,9 @@ func (s *Runtime) serverForRequest(r *http.Request) *mcp.Server {
 	if contains(token.Tools, governance.MCPToolReadChunkContext) {
 		server.AddTool(&mcp.Tool{Name: governance.MCPToolReadChunkContext, Title: "读取切片上下文", Description: "读取当前生效切片及同一版本内有限的启用邻接切片。", InputSchema: contextSchema(), Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &openWorld}}, s.contextTool(token, secret, requestMeta(r)))
 	}
+	if s.search.Graph != nil && contains(token.Tools, governance.MCPToolQueryGraph) {
+		server.AddTool(&mcp.Tool{Name: governance.MCPToolQueryGraph, Title: "查询图谱关系", Description: "在授权知识库内匹配实体并返回一跳关系和当前来源证据。", InputSchema: graphSchema(), Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &openWorld}}, s.graphTool(token, secret, requestMeta(r)))
+	}
 	return server
 }
 
@@ -395,7 +398,7 @@ func (s *Runtime) contextTool(token governance.MCPToken, secret string, meta req
 func (s *Runtime) invoke(ctx context.Context, snapshot governance.MCPToken, secret, tool string, initialKBs []string, meta requestMetadata, raw json.RawMessage, input any, work toolWork) (*mcp.CallToolResult, error) {
 	started := time.Now()
 	// 1. 每次工具调用重新校验 Token、空间成员和白名单，不依赖初始化时的授权快照。
-	token, authErr := s.auth.AuthorizeMCPCall(ctx, secret, snapshot.ID, tool, initialKBs)
+	readCtx, token, authErr := s.auth.AuthorizeMCPCall(ctx, secret, snapshot.ID, tool, initialKBs)
 	if authErr != nil {
 		return s.finish(ctx, snapshot, tool, meta, started, nil, 0, authErr)
 	}
@@ -413,12 +416,16 @@ func (s *Runtime) invoke(ctx context.Context, snapshot governance.MCPToken, secr
 	// 4. 解码知识库参数后再次做完整交集授权，再运行只读用例。
 	kbIDs := toolKBIDs(tool, input)
 	if len(kbIDs) > 0 {
-		token, authErr = s.auth.AuthorizeMCPCall(ctx, secret, snapshot.ID, tool, kbIDs)
+		readCtx, token, authErr = s.auth.AuthorizeMCPCall(readCtx, secret, snapshot.ID, tool, kbIDs)
 		if authErr != nil {
-			return s.finish(ctx, token, tool, meta, started, nil, 0, authErr)
+			return s.finish(ctx, snapshot, tool, meta, started, nil, 0, authErr)
 		}
 	}
-	output, kb, count, err := work(ctx, token)
+	output, kb, count, err := work(readCtx, token)
+	// 5. 返回内容前再次复核凭证范围及目标库授权，取消在调用期间已被撤销的读取。
+	if err == nil {
+		_, _, err = s.auth.AuthorizeMCPCall(readCtx, secret, snapshot.ID, tool, kbIDs)
+	}
 	return s.finish(ctx, token, tool, meta, started, output, count, err, kb)
 }
 
@@ -490,6 +497,8 @@ func toolKBIDs(tool string, input any) []string {
 	case *sourceInput:
 		return []string{value.KBID}
 	case *contextInput:
+		return []string{value.KBID}
+	case *graphInput:
 		return []string{value.KBID}
 	default:
 		return nil
@@ -598,6 +607,13 @@ func fitResponse(value any, budget int) (any, bool, error) {
 			} else {
 				output.Hits = output.Hits[:last]
 			}
+			output.Truncated = true
+			value = output
+		case graphOutput:
+			if len(output.Relations) == 0 {
+				return nil, true, errors.New("图谱响应超出预算")
+			}
+			output.Relations = output.Relations[:len(output.Relations)-1]
 			output.Truncated = true
 			value = output
 		case sourceOutput:

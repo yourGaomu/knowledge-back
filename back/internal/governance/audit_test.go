@@ -17,7 +17,8 @@ func TestAuditActionDefinitionsAreStableAndUnique(t *testing.T) {
 		}
 		seen[item.Action] = true
 	}
-	if !seen["mcp.tool_call"] || !seen["space.update"] || !seen["doc.upload"] {
+	if !seen["mcp.tool_call"] || !seen["space.update"] || !seen["doc.upload"] || !seen["doc.import_text"] ||
+		!seen["model.endpoint.create"] || !seen["model.endpoint.update"] {
 		t.Fatal("字典缺少当前持久化动作")
 	}
 	// 2. 调用方修改返回切片不得污染进程内的稳定字典。

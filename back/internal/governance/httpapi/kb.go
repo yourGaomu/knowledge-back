@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -77,15 +78,64 @@ type kbGrantResponse struct {
 	GrantedAt *time.Time `json:"granted_at,omitempty"` // 最近授权时间，无授权时省略。
 }
 
+// kbTagsResponse 返回当前会话可读取知识库中的标签候选及文档数。
+type kbTagsResponse struct {
+	Tags []kbTagCountResponse `json:"tags"` // 标签数组；无匹配时返回空数组。
+}
+
+// kbTagCountResponse 描述一个标签候选及其非撤下文档覆盖数。
+type kbTagCountResponse struct {
+	Name  string `json:"name"`  // 标签规范文本。
+	Count int    `json:"count"` // 当前知识库非撤下文档中的出现文档数。
+}
+
 // registerKnowledgeBases 在经过同源与会话写保护的 API 下注册知识库路由。
 func (h *handler) registerKnowledgeBases(api *gin.RouterGroup) {
 	kbs := api.Group("/spaces/:space/knowledge-bases")
+	if h.documents != nil && h.documents.MetadataFilteringEnabled {
+		h.registerMetadataSchema(kbs)
+	}
 	httpserver.Read(kbs, "", h.listKBs)
 	kbs.POST("", h.createKB)
 	httpserver.Read(kbs, "/:kb", h.getKB)
 	kbs.PATCH("/:kb", h.updateKB)
 	httpserver.Read(kbs, "/:kb/access-grants", h.listKBGrants)
+	httpserver.Read(kbs, "/:kb/tags", h.listKBTags)
 	kbs.PUT("/:kb/access-grants/:user", h.setKBGrant)
+	if h.service.SpaceModelsEnabled() {
+		httpserver.Read(kbs, "/:kb/settings", h.getKBSettings)
+		kbs.PUT("/:kb/settings", h.updateKBSettings)
+	}
+	if h.embeddingRebuildEnabled() {
+		h.registerKBEmbedding(kbs)
+	}
+	if h.graphProjectionEnabled() {
+		httpserver.Read(kbs, "/:kb/graph/settings", h.getKBGraphSettings)
+		kbs.PUT("/:kb/graph/settings", h.putKBGraphSettings)
+	}
+	if h.search != nil && h.search.Graph != nil {
+		kbs.POST("/:kb/graph/query", h.queryKBGraph)
+	}
+	if h.graphBrowseEnabled() {
+		httpserver.Read(kbs, "/:kb/graph/evidence", h.graphEvidenceList)
+		httpserver.Read(kbs, "/:kb/graph/entities", h.graphEntityList)
+		httpserver.Read(kbs, "/:kb/graph/status", h.graphStatusSummary)
+	}
+}
+
+// listKBTags 接收路径 space/kb 与查询 q，返回 {tags:[{name,count}]}；会话必须拥有该库正文读取权限。
+func (h *handler) listKBTags(c *gin.Context) {
+	// 1. 应用层在同一 PostgreSQL 快照复核库内容权限，再按最多 100 条候选查询标签。
+	tags, err := h.service.ListKBTags(c.Request.Context(), cookieSecret(c.Request), c.Param("space"), c.Param("kb"), c.Query("q"))
+	if err != nil {
+		h.fail(c.Writer, c.Request, err)
+		return
+	}
+	result := kbTagsResponse{Tags: make([]kbTagCountResponse, 0, len(tags))}
+	for _, tag := range tags {
+		result.Tags = append(result.Tags, kbTagCountResponse{Name: tag.Name, Count: tag.Count})
+	}
+	writeJSON(c.Writer, http.StatusOK, result)
 }
 
 // listKBs 接收空间、视图及筛选游标，返回内容或管理摘要分页。
@@ -218,7 +268,7 @@ func kbManagementDTO(k governance.KnowledgeBase) kbManagementResponse {
 func kbContentDTO(k governance.KnowledgeBase) kbContentResponse {
 	return kbContentResponse{kbManagementResponse: kbManagementDTO(k), Channels: map[string]bool{"bm25": k.Channels.BM25, "vector": k.Channels.Vector, "graph": k.Channels.Graph},
 		PublishedSeq: k.PublishedSeq,
-		Readiness:    map[string]bool{"embedding_profile_configured": k.VectorProfileHash != "", "graph_extractor_configured": false, "reindexing": false},
+		Readiness:    map[string]bool{"embedding_profile_configured": k.VectorProfileHash != "", "graph_extractor_configured": k.Channels.Graph, "reindexing": k.Reindexing},
 		Stats:        map[string]int64{"documents": k.Stats.Count, "published_documents": k.Stats.Published, "processing": k.Stats.Processing, "failed": k.Stats.Failed, "withdrawn": k.Stats.Withdrawn, "chunks": k.Stats.Chunks, "storage_bytes": k.Stats.Bytes}}
 }
 

@@ -104,6 +104,8 @@ func requireManualAck(d Document, ack bool) error {
 }
 
 type ChunkReader interface {
+	// LoadChunkProjection 按尝试 UUID、BM25 物理目标和可领取时间读取仍有权投影的切片。
+	LoadChunkProjection(context.Context, string, string, time.Time) (ChunkProjection, error)
 	// Chunk 按空间及库定位指定切片，连同当前文档版本状态返回。
 	Chunk(context.Context, DocumentScope, string) (Chunk, error)
 	// Chunks 查询同库指定版本中的切片，保留原始定位。

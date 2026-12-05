@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -11,9 +12,9 @@ import (
 // LoadPublication 用解析尝试 UUID 查询发布记录，不从队列接受业务范围。
 func (t txStore) LoadPublication(ctx context.Context, id string) (p governance.Publication, err error) {
 	err = t.db.WithContext(ctx).Raw(`SELECT p.attempt_id,a.request_id,p.space_id,p.kb_id,COALESCE(p.seq,0),COALESCE(p.target,''),COALESCE(p.vector_target,''),COALESCE(p.vector_profile_hash,''),p.status,
-	    p.acknowledged_ordinal,p.closed_ordinal,p.next_at,COALESCE(p.lease_id::text,''),p.lease_until,COALESCE(p.write_epoch,0),a.trigger='restore' FROM knowledge_publications p
+	    p.acknowledged_ordinal,p.closed_ordinal,p.next_at,COALESCE(p.lease_id::text,''),p.lease_until,COALESCE(p.write_epoch,0),a.trigger='restore',p.metadata_version,p.metadata_schema_version FROM knowledge_publications p
 	    JOIN knowledge_document_attempts a ON a.id=p.attempt_id WHERE p.attempt_id=?`, id).Row().
-		Scan(&p.AttemptID, &p.RequestID, &p.Scope.Space, &p.Scope.KB, &p.Seq, &p.Target, &p.VectorTarget, &p.VectorProfileHash, &p.Status, &p.Ack, &p.Closed, &p.Due, &p.Lease, &p.Until, &p.WriteEpoch, &p.Restore)
+		Scan(&p.AttemptID, &p.RequestID, &p.Scope.Space, &p.Scope.KB, &p.Seq, &p.Target, &p.VectorTarget, &p.VectorProfileHash, &p.Status, &p.Ack, &p.Closed, &p.Due, &p.Lease, &p.Until, &p.WriteEpoch, &p.Restore, &p.MetadataVersion, &p.MetadataSchemaVersion)
 	return p, notFound(err)
 }
 
@@ -27,8 +28,8 @@ func (t txStore) OtherReservation(ctx context.Context, scope governance.Document
 // SavePublication 写入已在治理锁下验证的预留、租约及进度，不允许改写终态。
 func (t txStore) SavePublication(ctx context.Context, p governance.Publication, code string) error {
 	res := t.db.WithContext(ctx).Exec(`UPDATE knowledge_publications SET seq=NULLIF(?::bigint,0),target=NULLIF(?,''),vector_target=NULLIF(?,''),vector_profile_hash=NULLIF(?,''),status=?,acknowledged_ordinal=?,closed_ordinal=?,next_at=?,
-	    lease_id=NULLIF(?,'')::uuid,lease_until=?,failure_code=?,write_epoch=NULLIF(?::bigint,0) WHERE attempt_id=? AND status='pending'`,
-		p.Seq, p.Target, p.VectorTarget, p.VectorProfileHash, p.Status, p.Ack, p.Closed, p.Due, p.Lease, p.Until, code, p.WriteEpoch, p.AttemptID)
+	    lease_id=NULLIF(?,'')::uuid,lease_until=?,failure_code=?,write_epoch=NULLIF(?::bigint,0),metadata_version=?,metadata_schema_version=? WHERE attempt_id=? AND status='pending'`,
+		p.Seq, p.Target, p.VectorTarget, p.VectorProfileHash, p.Status, p.Ack, p.Closed, p.Due, p.Lease, p.Until, code, p.WriteEpoch, p.MetadataVersion, p.MetadataSchemaVersion, p.AttemptID)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -47,11 +48,53 @@ func (t txStore) NextProjectionEpoch(ctx context.Context) (int64, error) {
 
 // PublicationChunks 返回当前完整作用域内指定版本的确定性切片批次。
 func (t txStore) PublicationChunks(ctx context.Context, v governance.DocumentVersion, after, limit int) ([]governance.PublicationChunk, error) {
-	var chunks []governance.PublicationChunk
-	err := t.db.WithContext(ctx).Raw(`SELECT c.id,c.ordinal,c.index_prefix || COALESCE(c.edited_body,c.body) AS text,c.disabled_code IS NOT NULL AS disabled,c.revision FROM knowledge_document_chunks c
-	    JOIN knowledge_document_versions v ON v.id=c.version_id WHERE v.id=? AND v.space_id=? AND v.kb_id=? AND c.ordinal>?
-	    ORDER BY c.ordinal LIMIT ?`, v.ID, v.Scope.Space, v.Scope.KB, after, limit).Scan(&chunks).Error
-	return chunks, err
+	// 1. 先读取本批共享的知识库 Schema，避免在事务连接仍有切片结果集时发起新查询。
+	schema, err := t.MetadataSchema(ctx, v.Scope.Space, v.Scope.KB)
+	if err != nil {
+		return nil, err
+	}
+	// 2. 读取当前文档标签及元数据值，并严格限定版本归属与有界批次。
+	rows, err := t.db.WithContext(ctx).Raw(`SELECT c.id,c.ordinal,c.index_prefix || COALESCE(c.edited_body,c.body) AS text,c.disabled_code IS NOT NULL AS disabled,c.revision,
+	    d.tags,d.builtin_metadata,d.metadata_values,d.metadata_version FROM knowledge_document_chunks c
+	    JOIN knowledge_document_versions v ON v.id=c.version_id
+	    JOIN knowledge_documents d ON (d.space_id,d.kb_id,d.id)=(v.space_id,v.kb_id,v.document_id)
+	    WHERE v.id=? AND v.space_id=? AND v.kb_id=? AND c.ordinal>?
+	    ORDER BY c.ordinal LIMIT ?`, v.ID, v.Scope.Space, v.Scope.KB, after, limit).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	// 3. 按 Schema 生成过滤字段，未启用过滤的值不进入搜索投影。
+	chunks := make([]governance.PublicationChunk, 0, limit)
+	for rows.Next() {
+		var chunk governance.PublicationChunk
+		var tagsJSON, builtinJSON, metadataJSON []byte
+		if err := rows.Scan(&chunk.ID, &chunk.Ordinal, &chunk.Text, &chunk.Disabled, &chunk.Revision, &tagsJSON, &builtinJSON, &metadataJSON, &chunk.MetadataVersion); err != nil {
+			return nil, err
+		}
+		var tags []string
+		var builtin, metadata map[string]any
+		if err := json.Unmarshal(tagsJSON, &tags); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(builtinJSON, &builtin); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(metadataJSON, &metadata); err != nil {
+			return nil, err
+		}
+		attributes, err := governance.BuildMetadataIndexAttributes(schema, builtin, metadata)
+		if err != nil {
+			return nil, err
+		}
+		chunk.Tags, chunk.MetadataAttributes = tags, attributes
+		chunk.MetadataSchemaVersion = max(1, schema.Version)
+		chunks = append(chunks, chunk)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return chunks, nil
 }
 
 // CompletePublication 在同一个治理写事务提交知识库序号、可见版本和成功账本。
@@ -103,25 +146,50 @@ func (t txStore) CompletePublication(ctx context.Context, p governance.Publicati
 			return errors.New("发布提交条件已改变")
 		}
 	}
+	// 4. 发布期间文档元数据若已变化，切片可能混有旧快照；新任务会对当前生效版本完整重投影。
+	document, err := t.Document(ctx, p.Scope, v.DocumentID)
+	if err != nil {
+		return err
+	}
+	schema, err := t.MetadataSchema(ctx, p.Scope.Space, p.Scope.KB)
+	if err != nil {
+		return err
+	}
+	if document.MetadataVersion != p.MetadataVersion || schema.Version != p.MetadataSchemaVersion {
+		kb, err := t.KB(ctx, p.Scope.Space, p.Scope.KB)
+		if err != nil {
+			return err
+		}
+		if err := t.ScheduleDocumentMetadataProjection(ctx, document, kb, p.RequestID, at); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // PendingPublications 扫描到期任务，跳过通道未就绪或已有其他未收敛序号的库。
-func (s Store) PendingPublications(ctx context.Context, target, vectorTarget, profileHash string, limit int) ([]string, error) {
+func (s Store) PendingPublications(ctx context.Context, target, vectorTarget, profileHash string, perKB bool, limit int) ([]string, error) {
 	var ids []string
 	err := s.DB.WithContext(ctx).Raw(`SELECT p.attempt_id FROM knowledge_publications p
 	    JOIN knowledge_bases k ON (k.space_id,k.id)=(p.space_id,p.kb_id)
 	    JOIN knowledge_document_attempts a ON a.id=p.attempt_id
 	    JOIN knowledge_document_versions v ON v.id=a.version_id
+	    LEFT JOIN knowledge_kb_embedding_settings s ON (s.space_id,s.kb_id)=(k.space_id,k.id)
+	    LEFT JOIN knowledge_kb_embedding_rebuilds j ON j.id=s.active_rebuild_id
 	    WHERE p.status='pending' AND p.next_at<=now() AND (p.lease_until IS NULL OR p.lease_until<=now())
 	      AND k.status='active' AND k.bm25
 	      AND (k.publication_target IS NULL OR k.publication_target=?) AND (p.target IS NULL OR p.target=?)
-	      AND ((NOT k.vector AND ?='' AND ?='') OR (k.vector AND k.vector_profile_hash=? AND (p.vector_target IS NULL OR p.vector_target=?) AND (p.vector_profile_hash IS NULL OR p.vector_profile_hash=?)))
-	      AND (NOT k.vector OR k.vector_profile_hash IS NOT NULL)
+	      AND ((NOT k.vector AND p.vector_target IS NULL AND p.vector_profile_hash IS NULL) OR
+	           (k.vector AND k.vector_profile_hash IS NOT NULL AND (p.vector_profile_hash IS NULL OR p.vector_profile_hash=k.vector_profile_hash) AND (
+	              (j.id IS NULL AND k.vector_profile_hash=? AND (k.vector_publication_target IS NULL OR k.vector_publication_target=?)
+	                AND (p.vector_target IS NULL OR p.vector_target=?)) OR
+	              (? AND j.status='completed' AND j.profile_hash=k.vector_profile_hash AND j.shadow_target IS NOT NULL
+	                AND (k.vector_publication_target IS NULL OR k.vector_publication_target=j.shadow_target)
+	                AND (p.vector_target IS NULL OR p.vector_target=j.shadow_target)))))
 	      AND (a.trigger<>'restore' OR EXISTS (SELECT 1 FROM knowledge_withdrawal_cleanup c WHERE c.document_id=v.document_id AND c.target=k.publication_target
 	        AND COALESCE(c.vector_target,'')=COALESCE(k.vector_publication_target,'') AND c.done))
 	      AND (p.seq IS NOT NULL OR NOT EXISTS (SELECT 1 FROM knowledge_publications reserved
 	        WHERE reserved.space_id=p.space_id AND reserved.kb_id=p.kb_id AND reserved.seq IS NOT NULL AND reserved.status<>'completed'))
-	ORDER BY p.next_at,p.attempt_id LIMIT ?`, target, target, vectorTarget, profileHash, profileHash, vectorTarget, profileHash, limit).Scan(&ids).Error
+	ORDER BY p.next_at,p.attempt_id LIMIT ?`, target, target, profileHash, vectorTarget, vectorTarget, perKB, limit).Scan(&ids).Error
 	return ids, err
 }

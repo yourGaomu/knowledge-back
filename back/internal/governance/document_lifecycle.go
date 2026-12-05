@@ -174,7 +174,7 @@ func (s *DocumentService) Withdraw(ctx context.Context, secret string, scope Doc
 }
 
 // Restore 在同库的已撤下文档上登记恢复，复用最后生效版本的切片和原件。
-// 返回仍不可检索的详情，重复提交活跃任务时返回原状态；不支持跨索引目标恢复。
+// 返回仍不可检索的详情。重复提交活跃任务时返回原状态，恢复只使用库当前绑定的物理目标。
 func (s *DocumentService) Restore(ctx context.Context, secret string, scope DocumentScope, id, request string) (out Document, err error) {
 	if !kbUUID(id) {
 		return out, ErrNotFound
@@ -189,7 +189,21 @@ func (s *DocumentService) Restore(ctx context.Context, secret string, scope Docu
 		if err != nil {
 			return err
 		}
-		vectorReady := !k.Channels.Vector || (s.VectorRestoreTarget != "" && s.VectorProfileHash != "" && k.VectorTarget == s.VectorRestoreTarget && k.VectorProfileHash == s.VectorProfileHash)
+		vectorReady := true
+		if k.Channels.Vector {
+			active, err := activeVectorBinding(ctx, tx, k)
+			if errors.Is(err, ErrVectorUnavailable) {
+				return ErrDocumentState
+			}
+			if err != nil {
+				return err
+			}
+			if active != nil {
+				vectorReady = s.VectorFactory != nil && s.Auth.SpaceModelsEnabled() && k.VectorTarget == active.ShadowTarget
+			} else {
+				vectorReady = s.VectorRestoreTarget != "" && s.VectorProfileHash != "" && k.VectorTarget == s.VectorRestoreTarget && k.VectorProfileHash == s.VectorProfileHash
+			}
+		}
 		if d.Withdrawal == nil || d.Current == nil || d.Current.ChunkCount == 0 || !k.Channels.BM25 || !vectorReady || s.RestoreTarget == "" || k.PublicationTarget != s.RestoreTarget {
 			return ErrDocumentState
 		}

@@ -120,7 +120,8 @@ func TestPostgresBM25AuthorizationAndSnapshot(t *testing.T) {
 	foreign := f
 	foreign.space, foreign.owner = foreignSpace, foreignOwner
 	expect(t, call(h, "POST", path, searchBody(first, foreign.makeKB(t, "其他空间", false)), &viewer, origin), 404, "not_found")
-	expect(t, call(h, "POST", path, searchBody(dual), &viewer, origin), 409, "search_scope_unavailable")
+	// 1.1 空库没有正式物理目标，显式选用 BM25 时应返回空结果，且不会触发召回。
+	expect(t, call(h, "POST", path, searchBody(dual), &viewer, origin), 200, `"hits":[]`)
 	expect(t, call(h, "POST", path, strings.Replace(searchBody(first), `"vector":false`, `"vector":true`, 1), &viewer, origin), 503, "search_unavailable")
 	if calls != 0 {
 		t.Fatal("未通过授权或参数校验的请求触发召回")

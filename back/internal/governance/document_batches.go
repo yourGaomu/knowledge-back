@@ -22,8 +22,10 @@ var (
 )
 
 type BatchMeta struct {
-	Title string   `json:"title"` // 未提交单文件标题时使用的批次默认标题。
-	Tags  []string `json:"tags"`  // 未提交单文件标签时使用的批次默认标签。
+	Title    string         `json:"title"`    // 未提交单文件标题时使用的批次默认标题。
+	Tags     []string       `json:"tags"`     // 未提交单文件标签时使用的批次默认标签。
+	Builtin  map[string]any `json:"builtin"`  // 批次默认内置元数据；单文件值可覆盖。
+	Metadata map[string]any `json:"metadata"` // 批次默认自定义元数据；单文件值可覆盖。
 }
 
 type BatchCreate struct {

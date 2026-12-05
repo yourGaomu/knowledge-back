@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"myai-knowledge/internal/embeddingprofile"
+	"myai-knowledge/internal/modelprovider"
 	"myai-knowledge/internal/opensearch"
 )
 
@@ -27,7 +29,7 @@ func run() error {
 		return errors.New("缺少 KNOWLEDGE_OPENSEARCH_URL")
 	}
 	dimensions, err := strconv.Atoi(os.Getenv("KNOWLEDGE_EMBEDDING_DIMENSIONS"))
-	if err != nil || dimensions < 1 || dimensions > 4096 {
+	if err != nil || dimensions < 1 || dimensions > embeddingprofile.MaxDimensions {
 		return errors.New("KNOWLEDGE_EMBEDDING_DIMENSIONS 必须为 1–4096 的整数")
 	}
 	base := strings.TrimSuffix(strings.TrimSpace(os.Getenv("KNOWLEDGE_EMBEDDING_BASE_URL")), "/")
@@ -36,8 +38,8 @@ func run() error {
 	if base == "" || model == "" || version == "" {
 		return errors.New("请先配置 Embedding Base URL、模型 ID 和模型版本")
 	}
-	profile := opensearch.VectorProfile{Provider: "openai_embeddings", Endpoint: base + "#deployment-v1", Model: model, ModelVersion: version,
-		Preprocessing: "index_prefix+chunk_text_v1", Dimensions: dimensions, Distance: "cosinesimil", Normalization: "unit_l2"}
+	profile := embeddingprofile.Profile{Provider: modelprovider.OpenAIEmbeddings, Endpoint: base + "#deployment-v1", Model: model, ModelVersion: version,
+		Preprocessing: embeddingprofile.ChunkTextV1, Dimensions: dimensions, Distance: "cosinesimil", Normalization: "unit_l2"}
 	hash, err := profile.Hash()
 	if err != nil {
 		return errors.New("Embedding Profile 无效")

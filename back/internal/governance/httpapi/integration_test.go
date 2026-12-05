@@ -21,6 +21,7 @@ import (
 
 const origin = "http://127.0.0.1:5173"
 const testPassword = "Synthetic#Pass123"
+const governanceMigrationCount = 38
 
 type session struct {
 	cookie *http.Cookie // Opaque cookie returned by the test server.
@@ -65,7 +66,7 @@ func TestPostgresOwnerActivation(t *testing.T) {
 			if preexisting {
 				assertCount(t, ctx, pool, 1, `SELECT count(*) FROM documents WHERE id='legacy'`)
 			}
-			assertCount(t, ctx, pool, 18, `SELECT count(*) FROM knowledge_governance_migrations`)
+			assertCount(t, ctx, pool, governanceMigrationCount, `SELECT count(*) FROM knowledge_governance_migrations`)
 			svc, err := governance.NewService(store)
 			if err != nil {
 				t.Fatal(err)

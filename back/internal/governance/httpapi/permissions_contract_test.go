@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 
@@ -18,8 +19,8 @@ func TestMeDTOPermissionMatrix(t *testing.T) {
 		role string
 		want []string
 	}{
-		{role: governance.Owner, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view", "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "batch.manage", "chunk.edit", "chunk.toggle", "member.manage", "kb.create", "kb.manage_access", "audit.view", "doc.withdraw", "doc.restore"}},
-		{role: governance.Admin, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view", "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "batch.manage", "chunk.edit", "chunk.toggle", "member.manage", "kb.create", "kb.manage_access", "audit.view", "doc.withdraw", "doc.restore"}},
+		{role: governance.Owner, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view", "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "doc.delete", "batch.manage", "chunk.edit", "chunk.toggle", "member.manage", "kb.create", "kb.manage_access", "audit.view", "doc.withdraw", "doc.restore"}},
+		{role: governance.Admin, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view", "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "doc.delete", "batch.manage", "chunk.edit", "chunk.toggle", "member.manage", "kb.create", "kb.manage_access", "audit.view", "doc.withdraw", "doc.restore"}},
 		{role: governance.Editor, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view", "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "batch.manage", "chunk.edit", "chunk.toggle"}},
 		{role: governance.Viewer, want: []string{"space.view", "member.view", "kb.view", "search.debug", "doc.view", "batch.view"}},
 	}
@@ -62,6 +63,28 @@ func TestMeDTOHidesPermissionsWithoutOptionalServices(t *testing.T) {
 	}
 }
 
+func TestMeDTOMetadataSchemaPermissionFollowsRoleAndCapability(t *testing.T) {
+	// 1. Schema 管理只授予 Owner/Admin，且必须由服务端确认元数据链路已装配。
+	for _, role := range []string{governance.Owner, governance.Admin, governance.Editor, governance.Viewer} {
+		identity := governance.Identity{Memberships: []governance.Membership{{Space: governance.Space{ID: "space-id", Name: "测试空间", Status: governance.Active}, Role: role}}}
+		permissions := meDTO(identity, true, true, false, true).Memberships[0].Permissions
+		hasSchemaManage := slices.Contains(permissions, "schema.manage")
+		wantSchemaManage := role == governance.Owner || role == governance.Admin
+		if hasSchemaManage != wantSchemaManage {
+			t.Errorf("角色 %s 的 schema.manage = %t，期望 %t", role, hasSchemaManage, wantSchemaManage)
+		}
+		if !slices.Contains(permissions, "doc.edit_metadata") && role != governance.Viewer {
+			t.Errorf("已启用元数据能力时，角色 %s 应能编辑获准的文档元数据", role)
+		}
+		if disabled := meDTO(identity, true, true, false, false).Memberships[0].Permissions; slices.Contains(disabled, "schema.manage") || slices.Contains(disabled, "doc.edit_metadata") {
+			t.Errorf("元数据能力关闭时，角色 %s 仍获得了元数据权限：%v", role, disabled)
+		}
+		if withoutSearch := meDTO(identity, true, false, false, true).Memberships[0].Permissions; slices.Contains(withoutSearch, "schema.manage") || slices.Contains(withoutSearch, "doc.edit_metadata") {
+			t.Errorf("检索服务未装配时，角色 %s 仍获得了不可用的元数据权限：%v", role, withoutSearch)
+		}
+	}
+}
+
 func TestCapabilitiesReturnsCompleteAndHonestFeatureMatrix(t *testing.T) {
 	// 1. 不依赖外部服务，直接执行能力端点并解析公开 JSON 契约。
 	features, status := readCapabilityFeatures(t, &handler{})
@@ -70,13 +93,13 @@ func TestCapabilitiesReturnsCompleteAndHonestFeatureMatrix(t *testing.T) {
 	}
 
 	// 2. 所有前端识别的功能键都必须显式存在，未接通项目保持关闭。
-	known := []string{"auth", "spaces", "members", "kb_crud", "upload", "text_import", "url_import", "versions", "reparse", "withdraw", "restore", "retry", "cancel", "chunk_edit", "chunk_toggle", "ir_preview", "pdf_preview", "batches", "metadata_schema", "search", "rerank", "graph", "mcp_tokens", "byok", "audit", "platform_admin", "password_reset", "invite_email"}
+	known := []string{"auth", "spaces", "members", "kb_crud", "upload", "text_import", "url_import", "versions", "reparse", "withdraw", "restore", "retry", "cancel", "chunk_edit", "chunk_toggle", "ir_preview", "pdf_preview", "batches", "metadata_schema", "search", "rerank", "graph", "graph_query", "graph_browse", "graph_projection", "mcp_tokens", "byok", "embedding_rebuild", "audit", "platform_admin", "password_reset", "invite_email"}
 	for _, key := range known {
 		if _, exists := features[key]; !exists {
 			t.Errorf("能力矩阵缺少功能键 %q", key)
 		}
 	}
-	for _, key := range []string{"upload", "text_import", "url_import", "versions", "reparse", "withdraw", "restore", "retry", "cancel", "chunk_edit", "chunk_toggle", "ir_preview", "pdf_preview", "batches", "metadata_schema", "search", "rerank", "graph", "mcp_tokens", "byok", "password_reset", "invite_email"} {
+	for _, key := range []string{"upload", "text_import", "url_import", "versions", "reparse", "withdraw", "restore", "retry", "cancel", "chunk_edit", "chunk_toggle", "ir_preview", "pdf_preview", "batches", "metadata_schema", "search", "rerank", "graph", "graph_query", "graph_browse", "graph_projection", "mcp_tokens", "byok", "embedding_rebuild", "password_reset", "invite_email"} {
 		if features[key] {
 			t.Errorf("未装配服务时功能 %q 不应启用", key)
 		}
@@ -98,15 +121,22 @@ func TestCapabilitiesReflectsInstalledServices(t *testing.T) {
 	}
 
 	// 2. 当前已装配的文档及搜索功能开启，未装配的独立子系统仍关闭。
-	for _, key := range []string{"upload", "versions", "reparse", "withdraw", "restore", "retry", "chunk_edit", "chunk_toggle", "ir_preview", "batches", "search"} {
+	for _, key := range []string{"upload", "text_import", "versions", "reparse", "withdraw", "restore", "retry", "chunk_edit", "chunk_toggle", "ir_preview", "batches", "search"} {
 		if !features[key] {
 			t.Errorf("已装配服务的功能 %q 应启用", key)
 		}
 	}
-	for _, key := range []string{"url_import", "text_import", "pdf_preview", "metadata_schema", "rerank", "graph", "mcp_tokens", "byok", "password_reset", "invite_email"} {
+	for _, key := range []string{"url_import", "pdf_preview", "metadata_schema", "rerank", "graph", "mcp_tokens", "byok", "password_reset", "invite_email"} {
 		if features[key] {
 			t.Errorf("未装配服务的功能 %q 不应启用", key)
 		}
+	}
+	documents.MetadataFilteringEnabled = true
+	if features, _ := readCapabilityFeatures(t, &handler{documents: documents, search: search}); !features["metadata_schema"] {
+		t.Error("BM25 投影、元数据服务及检索均装配时应开放 metadata_schema")
+	}
+	if got := readCapabilityTextMax(t, &handler{documents: documents}); got != governance.MaxTextImportChars {
+		t.Errorf("文本导入字符上限 = %d，期望 %d", got, governance.MaxTextImportChars)
 	}
 }
 
@@ -127,4 +157,23 @@ func readCapabilityFeatures(t *testing.T, h *handler) (map[string]bool, int) {
 		t.Fatalf("解析能力接口响应失败：%v", err)
 	}
 	return response.Features, w.Code
+}
+
+func readCapabilityTextMax(t *testing.T, h *handler) int {
+	t.Helper()
+	// 1. 调用正式能力处理器并读取文本导入公开限制。
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/system/capabilities", nil)
+	h.capabilities(c)
+	var response struct {
+		TextImport struct {
+			MaxChars int `json:"max_chars"` // 服务端实际允许的 Unicode 字符上限。
+		} `json:"text_import"` // 文本导入能力及限制。
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("解析文本导入能力失败：%v", err)
+	}
+	return response.TextImport.MaxChars
 }

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,18 +23,19 @@ import (
 )
 
 const Neo4jEvidence = "neo4j_evidence"
+const maxDictionaryCaches = 12
 
 var (
 	databaseName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
-	errConfig    = errors.New("图谱召回连接或配置无效")
-	errInput     = errors.New("图谱召回授权快照或种子无效")
-	errRemote    = errors.New("图谱证据召回响应无效或未完成")
+	errConfig    = errors.New("图谱连接或配置无效")
+	errInput     = errors.New("图谱操作的作用域或输入无效")
+	errRemote    = errors.New("图谱数据库响应无效或操作未完成")
 )
 
 type Config struct {
 	Endpoint string // 平台配置的 Neo4j Query API 根地址；远端使用 HTTPS。
 	Database string // 平台指定的数据库名，不来自查询参数。
-	Username string // 最小权限只读账号。
+	Username string // 按调用用途授予最小权限的独立账号。
 	Password string // Neo4j 账号凭证，不进入错误或日志。
 }
 
@@ -46,6 +48,8 @@ type Query struct {
 }
 
 type Channel interface {
+	governance.GraphSearchIndex
+	governance.GraphBrowseIndex
 	// Check 对固定数据库执行只读常量查询，不读取任何知识内容。
 	Check(context.Context) error
 	// Recall 输入带空间、库和发布快照的已验证种子，只返回证据切片标识及修订号。
@@ -65,13 +69,27 @@ func NewRegistry() (*registry.Registry[Config, Channel], error) {
 }
 
 type neo4j struct {
-	callURL string            // 由平台端点与数据库组合的固定 Query API 地址。
-	cfg     Config            // 受信连接配置。
-	client  *http.Client      // 关闭代理和重定向的传输。
-	monitor *registry.Monitor // 同一图谱工厂的保护与计数。
+	callURL    string                       // 由平台端点与数据库组合的固定 Query API 地址。
+	cfg        Config                       // 受信连接配置。
+	client     *http.Client                 // 关闭代理和重定向的传输。
+	monitor    *registry.Monitor            // 同一图谱工厂的保护与计数。
+	cacheMu    sync.Mutex                   // 保护单实例的有界实体词典。
+	cache      map[string]cachedDictionary  // 由库作用域和图谱代次隔离。
+	cacheOrder []string                     // 最近使用顺序，超过上限时淘汰最久未用词典。
+	flights    map[string]*dictionaryFlight // 合并相同库代次的并发词典加载。
+}
+
+type dictionaryFlight struct {
+	done  chan struct{}    // 词典加载完成通知。
+	entry cachedDictionary // 加载成功的不可变词典快照。
+	err   error            // 仅包含稳定、脱敏错误类别。
 }
 
 func newNeo4j(_ context.Context, cfg Config, monitor *registry.Monitor) (Channel, error) {
+	return openNeo4j(cfg, monitor)
+}
+
+func openNeo4j(cfg Config, monitor *registry.Monitor) (*neo4j, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback())) ||
 		u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(cfg.Endpoint, "#%\\") ||
@@ -81,6 +99,7 @@ func newNeo4j(_ context.Context, cfg Config, monitor *registry.Monitor) (Channel
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	return &neo4j{callURL: strings.TrimRight(u.String(), "/") + "/db/" + cfg.Database + "/query/v2", cfg: cfg, monitor: monitor,
+		cache: make(map[string]cachedDictionary), flights: make(map[string]*dictionaryFlight),
 		client: &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
@@ -97,10 +116,10 @@ type recallParams struct {
 	Limit     int          `json:"limit"`     // 最终候选截断。
 }
 
-type graphRequest struct {
-	Statement  string        `json:"statement"`            // 固定的一跳证据查询。
-	Parameters *recallParams `json:"parameters,omitempty"` // 外部输入一律参数化；常量探针不传参数。
-	AccessMode string        `json:"accessMode"`           // read；账号也必须限只读。
+type graphRequest[P any] struct {
+	Statement  string `json:"statement"`            // 适配器定义的固定 Cypher。
+	Parameters *P     `json:"parameters,omitempty"` // 当前固定语句的参数；常量探针不传参数。
+	AccessMode string `json:"accessMode"`           // Read 或 Write，按适配器用途固定。
 }
 
 type graphResponse struct {
@@ -145,7 +164,7 @@ func (n *neo4j) Recall(ctx context.Context, q Query) ([]governance.SearchCandida
 
 func (n *neo4j) Check(ctx context.Context) error {
 	_, err := registry.Run(ctx, n.monitor, true, nil, func(ctx context.Context) (struct{}, error) {
-		result, err := n.query(ctx, graphRequest{Statement: "RETURN 1 AS ready", AccessMode: "Read"})
+		result, err := execute(ctx, n, graphRequest[recallParams]{Statement: "RETURN 1 AS ready", AccessMode: "Read"})
 		if err == nil && (!slices.Equal(result.Data.Fields, []string{"ready"}) || len(result.Data.Values) != 1 || len(result.Data.Values[0]) != 1 || string(result.Data.Values[0][0]) != "1") {
 			err = errRemote
 		}
@@ -163,7 +182,7 @@ func (n *neo4j) recall(ctx context.Context, q Query) ([]governance.SearchCandida
 	if len(p.Scopes) == 0 {
 		return []governance.SearchCandidate{}, nil
 	}
-	result, err := n.query(ctx, graphRequest{Statement: recallStatement, Parameters: &p, AccessMode: "Read"})
+	result, err := execute(ctx, n, graphRequest[recallParams]{Statement: recallStatement, Parameters: &p, AccessMode: "Read"})
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +205,11 @@ func (n *neo4j) recall(ctx context.Context, q Query) ([]governance.SearchCandida
 	return out, nil
 }
 
-func (n *neo4j) query(ctx context.Context, query graphRequest) (result graphResponse, err error) {
+func execute[P any](ctx context.Context, n *neo4j, query graphRequest[P]) (result graphResponse, err error) {
+	return executeBounded(ctx, n, query, 64<<10)
+}
+
+func executeBounded[P any](ctx context.Context, n *neo4j, query graphRequest[P], maxBytes int64) (result graphResponse, err error) {
 	body, err := json.Marshal(query)
 	if err != nil {
 		return result, errInput
@@ -209,8 +232,8 @@ func (n *neo4j) query(ctx context.Context, query graphRequest) (result graphResp
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return result, registry.ErrLimited
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
-	if err != nil || resp.StatusCode != http.StatusAccepted || len(data) > 64<<10 || json.Unmarshal(data, &result) != nil ||
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil || resp.StatusCode != http.StatusAccepted || int64(len(data)) > maxBytes || json.Unmarshal(data, &result) != nil ||
 		len(result.Errors) != 0 || result.Data == nil || result.Data.Values == nil {
 		return result, errRemote
 	}

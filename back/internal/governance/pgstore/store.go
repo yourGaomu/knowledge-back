@@ -18,15 +18,16 @@ var migrations embed.FS
 
 type Store struct{ DB *gorm.DB }
 
-// RequireVectorProfile 确认所有已启用向量的知识库均绑定当前部署 Profile。
-func (s Store) RequireVectorProfile(ctx context.Context, profileHash string) error {
+// RequireVectorProfile 校验已有向量库的活动 Profile 能由本次部署提供。perKB 表示具备每库向量运行能力。
+func (s Store) RequireVectorProfile(ctx context.Context, profileHash string, perKB bool) error {
 	var incompatible int64
-	var err error
-	if profileHash == "" {
-		err = s.DB.WithContext(ctx).Raw(`SELECT count(*) FROM knowledge_bases WHERE vector=true`).Row().Scan(&incompatible)
-	} else {
-		err = s.DB.WithContext(ctx).Raw(`SELECT count(*) FROM knowledge_bases WHERE vector=true AND vector_profile_hash IS DISTINCT FROM ?`, profileHash).Row().Scan(&incompatible)
-	}
+	// 1. 无活动绑定时需要明确的部署 Profile；存在活动绑定时要求本实例具备完整配置。
+	err := s.DB.WithContext(ctx).Raw(`SELECT count(*) FROM knowledge_bases k
+	    LEFT JOIN knowledge_kb_embedding_settings s ON (s.space_id,s.kb_id)=(k.space_id,k.id)
+	    LEFT JOIN knowledge_kb_embedding_rebuilds j ON j.id=s.active_rebuild_id
+	    WHERE k.vector AND NOT COALESCE(CASE WHEN j.id IS NULL THEN k.vector_profile_hash=NULLIF(?,'')
+	        ELSE ? AND j.status='completed' AND j.base_done AND j.shadow_target IS NOT NULL AND j.profile_hash=k.vector_profile_hash
+	            AND (k.published_seq=0 OR j.shadow_target=k.vector_publication_target) END,false)`, profileHash, perKB).Row().Scan(&incompatible)
 	if err != nil {
 		return err
 	}
@@ -100,8 +101,20 @@ func (s Store) FindAccount(ctx context.Context, email string) (governance.Accoun
 	return txStore{s.DB}.FindAccount(ctx, email)
 }
 
+// Session 读取有效浏览器会话或管理 API Token 身份；API Token 最近使用时间在只读快照外原子触碰。
 func (s Store) Session(ctx context.Context, digest []byte, now time.Time) (governance.Identity, error) {
-	return txStore{s.DB}.Session(ctx, digest, now)
+	// 1. 在同一身份查询中匹配会话或 Token，确保用户状态和 Token 有效期共同生效。
+	identity, err := txStore{s.DB}.Session(ctx, digest, now)
+	if err != nil {
+		return identity, err
+	}
+	// 2. Bearer Token 的最近使用时间由权威认证入口更新，不在只读检索事务中写入。
+	if identity.AuthMethod == governance.AuthMethodAPIToken {
+		if err := s.TouchAPIToken(ctx, identity.APITokenID, now); err != nil {
+			return governance.Identity{}, err
+		}
+	}
+	return identity, nil
 }
 
 func (s Store) EndSession(ctx context.Context, digest []byte) error {
@@ -163,13 +176,22 @@ func (t txStore) FindAccount(ctx context.Context, email string) (governance.Acco
 	return a, notFound(err)
 }
 
+// Session 在当前读写视图中核验凭证摘要，并加载账号的活动空间成员关系。
 func (t txStore) Session(ctx context.Context, digest []byte, now time.Time) (governance.Identity, error) {
+	// 1. 只接受有效会话/Token 和 active 账号；通过独立列返回认证方式以限制敏感个人接口。
 	var i governance.Identity
 	var lastLogin sql.NullTime
-	err := t.db.WithContext(ctx).Raw(`SELECT u.id,u.email,u.display_name,u.status,u.platform_role,u.created_at,u.last_login_at
-	    FROM knowledge_accounts u JOIN knowledge_sessions s ON s.user_id=u.id
-	    WHERE s.digest=? AND s.expires_at>? AND u.status='active'`, digest, now).Row().
-		Scan(&i.User.ID, &i.User.Email, &i.User.DisplayName, &i.User.Status, &i.User.Role, &i.User.CreatedAt, &lastLogin)
+	err := t.db.WithContext(ctx).Raw(`SELECT u.id,u.email,u.display_name,u.status,u.platform_role,u.created_at,u.last_login_at,
+	    CASE WHEN s.digest IS NOT NULL THEN 'session' ELSE 'api_token' END,
+	    COALESCE(a.id::text,''),COALESCE(a.name,'')
+	    FROM knowledge_accounts u
+	    LEFT JOIN knowledge_sessions s ON s.user_id=u.id AND s.digest=? AND s.expires_at>?
+	        AND NOT EXISTS (SELECT 1 FROM knowledge_mcp_tokens mt WHERE mt.session_digest=s.digest)
+	    LEFT JOIN knowledge_api_tokens a ON a.owner_id=u.id AND a.secret_digest=? AND a.status='active'
+	        AND (a.expires_at IS NULL OR a.expires_at>?)
+	    WHERE u.status='active' AND (s.digest IS NOT NULL OR a.id IS NOT NULL)`, digest, now, digest, now).Row().
+		Scan(&i.User.ID, &i.User.Email, &i.User.DisplayName, &i.User.Status, &i.User.Role, &i.User.CreatedAt, &lastLogin,
+			&i.AuthMethod, &i.APITokenID, &i.APITokenName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return i, governance.ErrUnauthenticated
 	}
@@ -180,6 +202,7 @@ func (t txStore) Session(ctx context.Context, digest []byte, now time.Time) (gov
 		value := lastLogin.Time
 		i.User.LastLoginAt = &value
 	}
+	// 2. 载入当前活动空间；后续每个业务用例仍按库权限和操作权限分别复核。
 	rows, err := t.db.WithContext(ctx).Raw(`SELECT s.id,s.name,s.description,s.status,s.created_at,s.updated_at,m.role
 	    FROM knowledge_memberships m JOIN knowledge_spaces s ON s.id=m.space_id
 	    WHERE m.user_id=? AND s.status='active' ORDER BY m.joined_at DESC, s.id`, i.User.ID).Rows()
@@ -286,8 +309,9 @@ func (t txStore) Consume(ctx context.Context, invite governance.Invite, member g
 
 func (t txStore) Audit(ctx context.Context, action, actor, space, requestID string, target governance.AuditTarget) error {
 	metadata := governance.AuditMetadataFromContext(ctx)
-	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(action,actor_id,actor_ref,actor_type,space_id,request_id,target_id,previous_role,new_role,resource_type,ip,user_agent)
-	    VALUES(?,?,?,'user',?,?,NULLIF(?,'')::uuid,NULLIF(?,''),NULLIF(?,''),?,NULLIF(?,'')::inet,NULLIF(?,''))`, action, actor, actor, space, requestID, target.ID, target.PreviousRole, target.NewRole, governance.AuditResourceType(action), metadata.IP, metadata.UserAgent).Error
+	ref, actorType, actorName := auditActor(metadata, actor)
+	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(action,actor_id,actor_ref,actor_type,actor_name,space_id,request_id,target_id,previous_role,new_role,resource_type,ip,user_agent)
+	    VALUES(?,?,?,?,NULLIF(?,''),?,?,NULLIF(?,'')::uuid,NULLIF(?,''),NULLIF(?,''),?,NULLIF(?,'')::inet,NULLIF(?,''))`, action, actor, ref, actorType, actorName, space, requestID, target.ID, target.PreviousRole, target.NewRole, governance.AuditResourceType(action), metadata.IP, metadata.UserAgent).Error
 }
 
 func notFound(err error) error {

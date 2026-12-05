@@ -25,13 +25,19 @@ type bm25MappingResponse struct {
 	Mappings struct {
 		Dynamic    string `json:"dynamic"` // 严格映射禁止写入未声明字段。
 		Properties struct {
-			SpaceID     bm25FieldMapping `json:"space_id"`       // 空间隔离字段。
-			KBID        bm25FieldMapping `json:"kb_id"`          // 知识库隔离字段。
-			VersionID   bm25FieldMapping `json:"version_id"`     // 版本排除字段。
-			Text        bm25FieldMapping `json:"text"`           // BM25 正文与中文分析字段。
-			Revision    bm25FieldMapping `json:"chunk_revision"` // 人工切片修订代次。
-			VisibleFrom bm25FieldMapping `json:"visible_from"`   // 含起点的发布可见序号。
-			VisibleTo   bm25FieldMapping `json:"visible_to"`     // 不含终点的发布可见序号。
+			SpaceID               bm25FieldMapping `json:"space_id"`                // 空间隔离字段。
+			KBID                  bm25FieldMapping `json:"kb_id"`                   // 知识库隔离字段。
+			VersionID             bm25FieldMapping `json:"version_id"`              // 版本排除字段。
+			Text                  bm25FieldMapping `json:"text"`                    // BM25 正文与中文分析字段。
+			Revision              bm25FieldMapping `json:"chunk_revision"`          // 人工切片修订代次。
+			VisibleFrom           bm25FieldMapping `json:"visible_from"`            // 含起点的发布可见序号。
+			VisibleTo             bm25FieldMapping `json:"visible_to"`              // 不含终点的发布可见序号。
+			Tags                  bm25FieldMapping `json:"tags"`                    // 文档标签精确过滤字段。
+			MetadataVersion       bm25FieldMapping `json:"metadata_version"`        // 权威元数据版本。
+			MetadataSchemaVersion bm25FieldMapping `json:"metadata_schema_version"` // 知识库 Schema 版本。
+			MetadataAttributes    struct {
+				Type string `json:"type"` // 固定 nested 类型化过滤容器。
+			} `json:"metadata_attributes"` // 不生成租户自定义顶层字段。
 		} `json:"properties"` // 所有业务查询和写入依赖的索引字段。
 	} `json:"mappings"` // 物理索引映射。
 }
@@ -73,7 +79,8 @@ func (b *BM25) validateMapping(ctx context.Context) error {
 	p := index.Mappings.Properties
 	if index.Mappings.Dynamic != "strict" || p.SpaceID.Type != "keyword" || p.KBID.Type != "keyword" ||
 		p.VersionID.Type != "keyword" || p.Text.Type != "text" || p.Text.Analyzer != "cjk" || p.Text.Similarity != "BM25" ||
-		p.Revision.Type != "integer" || p.VisibleFrom.Type != "long" || p.VisibleTo.Type != "long" {
+		p.Revision.Type != "integer" || p.VisibleFrom.Type != "long" || p.VisibleTo.Type != "long" ||
+		p.Tags.Type != "keyword" || p.MetadataVersion.Type != "integer" || p.MetadataSchemaVersion.Type != "integer" || p.MetadataAttributes.Type != "nested" {
 		return errors.New("OpenSearch BM25 索引映射不兼容")
 	}
 	return nil
@@ -113,11 +120,20 @@ func (p *Publisher) WritePublication(ctx context.Context, v governance.DocumentV
 }
 
 func publicationRow(v governance.DocumentVersion, c governance.PublicationChunk, from int64) Projection {
-	row := Projection{ID: c.ID, SpaceID: v.Scope.Space, KBID: v.Scope.KB, VersionID: v.ID, Text: c.Text, VisibleFrom: from, WriteVersion: v.WriteEpoch}
+	row := Projection{ID: c.ID, SpaceID: v.Scope.Space, KBID: v.Scope.KB, VersionID: v.ID, Text: c.Text, VisibleFrom: from, WriteVersion: v.WriteEpoch,
+		Tags: c.Tags, MetadataAttributes: convertMetadataAttributes(c.MetadataAttributes), MetadataVersion: c.MetadataVersion, MetadataSchemaVersion: c.MetadataSchemaVersion}
 	if c.Revision > 1 {
 		row.Revision = c.Revision
 	}
 	return row
+}
+
+func convertMetadataAttributes(values []governance.MetadataIndexAttribute) []MetadataAttribute {
+	attributes := make([]MetadataAttribute, 0, len(values))
+	for _, value := range values {
+		attributes = append(attributes, MetadataAttribute{Key: value.Key, Type: value.Type, Keyword: value.Keyword, Number: value.Number, Date: value.Date, Boolean: value.Boolean})
+	}
+	return attributes
 }
 
 // WriteChunkProjection 刷新同一生效版本中的切片修订；停用后清除索引正文。
@@ -133,6 +149,27 @@ func (p *Publisher) WriteChunkProjection(ctx context.Context, job governance.Chu
 		row.Text, row.VisibleFrom, row.tombstone = "", 0, true
 	}
 	if err := p.index.BulkIndex(ctx, []Projection{row}); err != nil {
+		return err
+	}
+	return p.verify(ctx)
+}
+
+// WriteDocumentMetadataProjection 仅替换现有 Chunk 的过滤字段，不覆盖正文、修订或发布可见范围。
+func (p *Publisher) WriteDocumentMetadataProjection(ctx context.Context, job governance.DocumentMetadataProjection) error {
+	if job.Target != p.Destination() || job.Epoch < 1 || job.MetadataVersion < 1 || len(job.Chunks) < 1 || len(job.Chunks) > MaxBatch {
+		return errors.New("文档元数据投影目标或版本无效")
+	}
+	if err := p.verify(ctx); err != nil {
+		return err
+	}
+	rows := make([]Projection, 0, len(job.Chunks))
+	for _, chunk := range job.Chunks {
+		if chunk.MetadataVersion != job.MetadataVersion {
+			return errors.New("文档元数据投影批次版本不一致")
+		}
+		rows = append(rows, Projection{ID: chunk.ID, Tags: chunk.Tags, MetadataAttributes: convertMetadataAttributes(chunk.MetadataAttributes), MetadataVersion: chunk.MetadataVersion, MetadataSchemaVersion: job.MetadataSchemaVersion})
+	}
+	if err := writeMetadataUpdates(ctx, p.index.indexClient, rows); err != nil {
 		return err
 	}
 	return p.verify(ctx)

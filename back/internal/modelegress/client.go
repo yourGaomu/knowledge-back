@@ -4,6 +4,7 @@ package modelegress
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -26,12 +27,13 @@ const (
 )
 
 var (
-	ErrConfig   = errors.New("模型端点出站配置无效")
-	ErrDenied   = errors.New("模型出站未授权")
-	ErrRemote   = errors.New("模型端点请求或响应无效")
-	ErrLimited  = errors.New("模型端点限流")
-	pathPattern = regexp.MustCompile(`^(?:/[a-zA-Z0-9_-]+)*/?$`)
-	reserved    = []netip.Prefix{
+	ErrConfig             = errors.New("模型端点出站配置无效")
+	ErrDenied             = errors.New("模型出站未授权")
+	ErrRemote             = errors.New("模型端点请求或响应无效")
+	ErrLimited            = errors.New("模型端点限流")
+	ErrCredentialRejected = errors.New("模型端点拒绝凭证")
+	pathPattern           = regexp.MustCompile(`^(?:/[a-zA-Z0-9_-]+)*/?$`)
+	reserved              = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
 		netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
 		netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("64:ff9b::/96"),
@@ -112,14 +114,30 @@ func (e *Endpoint) PostJSON(ctx context.Context, operation string, input, output
 	host := e.url.Hostname()
 
 	// 2. 不重用连接、不执行系统代理或重定向；原域名仍用于 HTTPS 证书校验。
-	transport := &http.Transport{DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: e.roots},
-		MaxResponseHeaderBytes: 32 << 10, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10,
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// 2.1 在 TLS 握手后且发送请求前再次复核权威授权，缩短解析与握手期间的撤权窗口。
 			calledHost, port, err := net.SplitHostPort(addr)
 			if err != nil || !strings.EqualFold(calledHost, host) || port != e.port {
 				return nil, ErrDenied
 			}
-			return e.dial(ctx, network, net.JoinHostPort(addresses[0].Unmap().String(), port))
+			socket, err := e.dial(ctx, network, net.JoinHostPort(addresses[0].Unmap().String(), port))
+			if err != nil {
+				return nil, err
+			}
+			conn := tls.Client(socket, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: e.roots})
+			handshake, cancelHandshake := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelHandshake()
+			if err := conn.HandshakeContext(handshake); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			currentKey, err := e.authorize(ctx)
+			if err != nil || subtle.ConstantTimeCompare([]byte(currentKey), []byte(key)) != 1 {
+				_ = conn.Close()
+				return nil, ErrDenied
+			}
+			return conn, nil
 		}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -131,11 +149,17 @@ func (e *Endpoint) PostJSON(ctx context.Context, operation string, input, output
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, ErrDenied) {
+			return sanitized(bounded, ErrDenied)
+		}
 		return sanitized(bounded, ErrRemote)
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusTooManyRequests {
 		return ErrLimited
+	}
+	if res.StatusCode == http.StatusUnauthorized {
+		return ErrCredentialRejected
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return ErrRemote

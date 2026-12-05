@@ -9,6 +9,14 @@ import (
 	"myai-knowledge/internal/governance"
 )
 
+// auditActor 将请求内已认证的 Token 身份映射到审计主体；普通会话仍记录账号 UUID。
+func auditActor(metadata governance.AuditRequestMetadata, user string) (ref, actorType, actorName string) {
+	if metadata.ActorType == "api_token" && metadata.ActorRef != "" {
+		return metadata.ActorRef, "api_token", metadata.ActorName
+	}
+	return user, "user", ""
+}
+
 // AuditLogs 通过 PostgreSQL 权威审计表执行参数化筛选及稳定游标分页。
 func (t txStore) AuditLogs(ctx context.Context, f governance.AuditFilter) ([]governance.AuditEvent, error) {
 	// 1. 仅拼接固定查询片段；所有筛选值和数组均通过 GORM 参数绑定。

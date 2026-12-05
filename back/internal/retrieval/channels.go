@@ -16,6 +16,7 @@ type BM25Channel interface {
 	governance.PublicationIndex
 	governance.WithdrawalCleanupIndex
 	governance.ChunkProjectionIndex
+	governance.DocumentMetadataProjectionIndex
 	// Check 验证已绑定的物理索引身份，不提交检索正文。
 	Check(context.Context) error
 }
@@ -67,7 +68,12 @@ func (b monitoredBM25) Check(ctx context.Context) error {
 }
 
 func (b monitoredBM25) Recall(ctx context.Context, space string, seqs map[string]int64, excluded []string, query string, limit int) ([]governance.SearchCandidate, error) {
+	return b.RecallWithFilters(ctx, space, seqs, excluded, query, limit, governance.SearchFilters{})
+}
+
+// RecallWithFilters 通过统一 Registry 监控执行带类型化过滤的 BM25 召回。
+func (b monitoredBM25) RecallWithFilters(ctx context.Context, space string, seqs map[string]int64, excluded []string, query string, limit int, filters governance.SearchFilters) ([]governance.SearchCandidate, error) {
 	return registry.Run(ctx, b.monitor, false, opensearch.ClassifyRecall, func(ctx context.Context) ([]governance.SearchCandidate, error) {
-		return b.Publisher.Recall(ctx, space, seqs, excluded, query, limit)
+		return b.Publisher.RecallWithFilters(ctx, space, seqs, excluded, query, limit, filters)
 	})
 }

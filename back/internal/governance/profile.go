@@ -26,6 +26,9 @@ func (s *Service) UpdateProfile(ctx context.Context, secret, requestID string, i
 		if err != nil {
 			return err
 		}
+		if actor.AuthMethod != AuthMethodSession {
+			return ErrForbidden
+		}
 		if actor.User.DisplayName == in.DisplayName {
 			return nil
 		}
@@ -53,6 +56,9 @@ func (s *Service) ChangePassword(ctx context.Context, secret, requestID, current
 	if err != nil {
 		return err
 	}
+	if identity.AuthMethod != AuthMethodSession {
+		return ErrForbidden
+	}
 	account, err := s.store.FindAccount(ctx, identity.User.Email)
 	if err != nil {
 		return err
@@ -72,7 +78,7 @@ func (s *Service) ChangePassword(ctx context.Context, secret, requestID, current
 		if err != nil {
 			return err
 		}
-		if actor.User.ID != account.User.ID {
+		if actor.AuthMethod != AuthMethodSession || actor.User.ID != account.User.ID {
 			return ErrUnauthenticated
 		}
 		current, err := tx.FindAccount(ctx, identity.User.Email)

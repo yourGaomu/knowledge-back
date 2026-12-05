@@ -147,7 +147,9 @@ func registerCompletedUpload(ctx context.Context, tx Tx, actor User, u UploadSes
 	if err := applyKBMutation(&meta, KBMutation{Tags: &m.Tags}); err != nil {
 		return Document{}, v, err
 	}
-	doc := Document{ID: v.DocumentID, Scope: scope, Title: title, Tags: meta.Tags, Creator: actor, CreatedAt: v.CreatedAt, UpdatedAt: v.CreatedAt, Latest: v}
+	doc := Document{ID: v.DocumentID, Scope: scope, Title: title, SourceType: "upload", Tags: meta.Tags,
+		BuiltinMetadata: cloneMetadataMap(m.Builtin), Metadata: cloneMetadataMap(m.Metadata), MetadataVersion: 1, MetadataSync: "synced",
+		Creator: actor, CreatedAt: v.CreatedAt, UpdatedAt: v.CreatedAt, Latest: v}
 	var item BatchItem
 	if batchID != "" {
 		b, err := uploadBatch(ctx, tx, scope, actor.ID, m)
@@ -160,9 +162,26 @@ func registerCompletedUpload(ctx context.Context, tx Tx, actor User, u UploadSes
 		if m.Tags == nil && b.Meta.Tags != nil {
 			doc.Tags = b.Meta.Tags
 		}
+		if len(b.Meta.Builtin) > 0 || len(b.Meta.Metadata) > 0 {
+			doc.BuiltinMetadata = mergeMetadataDefaults(b.Meta.Builtin, m.Builtin)
+			doc.Metadata = mergeMetadataDefaults(b.Meta.Metadata, m.Metadata)
+		}
 		item = BatchItem{ID: uuid.NewString(), Scope: scope, BatchID: b.ID, Filename: v.Filename, DocumentID: v.DocumentID, VersionID: v.ID,
-			UploadKey: m.batchUploadKey(), AttemptID: a.ID, Fingerprint: batchFingerprint([]any{v.SHA256, v.Filename, doc.Title, doc.Tags})}
+			UploadKey: m.batchUploadKey(), AttemptID: a.ID, Fingerprint: batchFingerprint([]any{v.SHA256, v.Filename, doc.Title, doc.Tags, doc.BuiltinMetadata, doc.Metadata})}
 	}
+	// 3. 按当前知识库 Schema 校验断点续传携带的最终元数据，确保合并后仍是可发布的快照。
+	schema, err := tx.MetadataSchema(ctx, scope.Space, scope.KB)
+	if err != nil {
+		return doc, v, err
+	}
+	builtin, err := normalizeBuiltinMetadata(doc, &doc.BuiltinMetadata)
+	if err != nil {
+		return doc, v, err
+	}
+	if err := validateDocumentMetadata(schema, doc.Metadata); err != nil {
+		return doc, v, err
+	}
+	doc.BuiltinMetadata = builtin
 	if err := tx.InsertDocument(ctx, doc, a, nil); err != nil {
 		var duplicate DuplicateDocumentError
 		if batchID != "" && errors.As(err, &duplicate) {

@@ -20,7 +20,7 @@ const chunkSelect = `SELECT c.id,c.ordinal,COALESCE(c.edited_body,c.body),c.sour
 	CASE WHEN d.withdrawn_at IS NOT NULL OR v.superseded_seq IS NOT NULL OR NOT k.bm25 THEN 'n/a'
         WHEN cp.chunk_id IS NOT NULL THEN 'pending' WHEN v.published_seq IS NOT NULL THEN 'synced' ELSE 'n/a' END
     FROM knowledge_document_chunks c JOIN knowledge_document_versions v ON v.id=c.version_id
-    JOIN knowledge_documents d ON d.id=v.document_id JOIN knowledge_bases k ON (k.space_id,k.id)=(v.space_id,v.kb_id)
+    JOIN knowledge_documents d ON d.id=v.document_id AND d.deleted_at IS NULL JOIN knowledge_bases k ON (k.space_id,k.id)=(v.space_id,v.kb_id)
     JOIN LATERAL (SELECT id,status,superseded_seq FROM knowledge_document_versions WHERE document_id=v.document_id ORDER BY number DESC LIMIT 1) lv ON true
     LEFT JOIN knowledge_accounts du ON du.id=c.disabled_by LEFT JOIN knowledge_accounts uu ON uu.id=c.updated_by
     LEFT JOIN knowledge_chunk_projections cp ON cp.chunk_id=c.id`
@@ -162,10 +162,30 @@ const projectionJoin = ` FROM knowledge_chunk_projections p JOIN knowledge_docum
 
 // LoadChunkProjection 仅查找当前仍生效且没有更高发布写入代次的任务。
 func (t txStore) LoadChunkProjection(ctx context.Context, id, target string, at time.Time) (p governance.ChunkProjection, err error) {
+	var tagsJSON, builtinJSON, metadataJSON []byte
 	err = t.db.WithContext(ctx).Raw(`SELECT p.attempt_id,p.target,COALESCE(p.vector_target,''),COALESCE(p.vector_profile_hash,''),p.request_id,p.epoch,v.space_id,v.kb_id,v.id,v.published_seq,c.id,c.ordinal,
-	        c.index_prefix || COALESCE(c.edited_body,c.body),c.disabled_code IS NOT NULL,c.revision`+projectionJoin+` AND p.attempt_id=?`, target, at, id).Row().Scan(
-		&p.ID, &p.Target, &p.VectorTarget, &p.VectorProfileHash, &p.Request, &p.Version.WriteEpoch, &p.Version.Scope.Space, &p.Version.Scope.KB, &p.Version.ID, &p.Version.PublishedSeq, &p.Chunk.ID, &p.Chunk.Ordinal, &p.Chunk.Text, &p.Chunk.Disabled, &p.Chunk.Revision)
-	return p, notFound(err)
+	        c.index_prefix || COALESCE(c.edited_body,c.body),c.disabled_code IS NOT NULL,c.revision,d.tags,d.builtin_metadata,d.metadata_values,d.metadata_version`+projectionJoin+` AND p.attempt_id=?`, target, at, id).Row().Scan(
+		&p.ID, &p.Target, &p.VectorTarget, &p.VectorProfileHash, &p.Request, &p.Version.WriteEpoch, &p.Version.Scope.Space, &p.Version.Scope.KB, &p.Version.ID, &p.Version.PublishedSeq, &p.Chunk.ID, &p.Chunk.Ordinal, &p.Chunk.Text, &p.Chunk.Disabled, &p.Chunk.Revision, &tagsJSON, &builtinJSON, &metadataJSON, &p.Chunk.MetadataVersion)
+	if err != nil {
+		return p, notFound(err)
+	}
+	var builtin, metadata map[string]any
+	if err := json.Unmarshal(tagsJSON, &p.Chunk.Tags); err != nil {
+		return p, err
+	}
+	if err := json.Unmarshal(builtinJSON, &builtin); err != nil {
+		return p, err
+	}
+	if err := json.Unmarshal(metadataJSON, &metadata); err != nil {
+		return p, err
+	}
+	schema, err := t.MetadataSchema(ctx, p.Version.Scope.Space, p.Version.Scope.KB)
+	if err != nil {
+		return p, err
+	}
+	p.Chunk.MetadataAttributes, err = governance.BuildMetadataIndexAttributes(schema, builtin, metadata)
+	p.Chunk.MetadataSchemaVersion = max(1, schema.Version)
+	return p, err
 }
 
 // FinishChunkProjection 确认或延后本次任务，新代次不受影响。
@@ -178,7 +198,13 @@ func (t txStore) FinishChunkProjection(ctx context.Context, id string, next *tim
 }
 
 // PendingChunkProjections 扫描当前索引可执行的任务，不返回正文。
-func (s Store) PendingChunkProjections(ctx context.Context, target, vectorTarget, profileHash string, limit int) (ids []string, err error) {
-	err = s.DB.WithContext(ctx).Raw(`SELECT p.attempt_id`+projectionJoin+` AND COALESCE(p.vector_target,'')=? AND COALESCE(p.vector_profile_hash,'')=? ORDER BY p.next_at,p.attempt_id LIMIT ?`, target, time.Now(), vectorTarget, profileHash, limit).Scan(&ids).Error
+func (s Store) PendingChunkProjections(ctx context.Context, target, vectorTarget, profileHash string, perKB bool, limit int) (ids []string, err error) {
+	err = s.DB.WithContext(ctx).Raw(`SELECT p.attempt_id`+projectionJoin+` AND (
+	    (p.vector_target IS NULL AND p.vector_profile_hash IS NULL) OR
+	    (p.vector_target=? AND p.vector_profile_hash=? AND NOT EXISTS(
+	        SELECT 1 FROM knowledge_kb_embedding_settings s WHERE s.space_id=k.space_id AND s.kb_id=k.id AND s.active_rebuild_id IS NOT NULL)) OR
+	    (? AND EXISTS(SELECT 1 FROM knowledge_kb_embedding_settings s JOIN knowledge_kb_embedding_rebuilds j ON j.id=s.active_rebuild_id
+	        WHERE s.space_id=k.space_id AND s.kb_id=k.id AND j.status='completed' AND j.shadow_target=p.vector_target AND j.profile_hash=p.vector_profile_hash)))
+	    ORDER BY p.next_at,p.attempt_id LIMIT ?`, target, time.Now(), vectorTarget, profileHash, perKB, limit).Scan(&ids).Error
 	return
 }

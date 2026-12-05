@@ -46,9 +46,20 @@ func scanMCPToken(row scanner) (governance.MCPToken, error) {
 	return token, nil
 }
 
-// MCPTokenByDigest 只返回仍处于有效期内的活动 Token，过期或撤销统一视为未认证。
+// MCPTokenByDigest 按摘要和校验时间返回当前有效的 MCP Token，用于 Streamable HTTP 认证。
 func (s Store) MCPTokenByDigest(ctx context.Context, digest []byte, at time.Time) (governance.MCPToken, error) {
-	return scanMCPToken(s.DB.WithContext(ctx).Raw(`SELECT `+mcpTokenColumns+mcpTokenJoin+` WHERE t.session_digest=? AND t.status='active' AND (t.expires_at IS NULL OR t.expires_at>?)`, digest, at).Row())
+	return txStore{s.DB}.MCPTokenByDigest(ctx, digest, at)
+}
+
+// MCPTokenByDigest 在当前快照中校验凭证、账号和所属空间成员资格，失效时返回 ErrNotFound。
+func (t txStore) MCPTokenByDigest(ctx context.Context, digest []byte, at time.Time) (governance.MCPToken, error) {
+	// 1. 用同一查询确认凭证仍有效且签发人属于该活动空间。
+	return scanMCPToken(t.db.WithContext(ctx).Raw(`SELECT `+mcpTokenColumns+mcpTokenJoin+`
+	    JOIN knowledge_sessions se ON se.digest=t.session_digest AND se.user_id=t.owner_id
+	    JOIN knowledge_memberships m ON m.space_id=t.space_id AND m.user_id=t.owner_id
+	    JOIN knowledge_spaces sp ON sp.id=t.space_id
+	    WHERE t.session_digest=? AND t.status='active' AND se.expires_at>? AND (t.expires_at IS NULL OR t.expires_at>?)
+	      AND o.status='active' AND sp.status='active'`, digest, at, at).Row())
 }
 
 // MCPTokenByID 读取管理视图所需的 Token 元数据，不返回会话摘要。

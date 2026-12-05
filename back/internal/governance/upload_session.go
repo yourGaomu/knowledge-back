@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"myai-knowledge/internal/ingest"
@@ -39,6 +41,8 @@ type UploadManifest struct {
 	DocumentID  string   `json:"document_id"`          // 换版目标 UUID。首次导入为空。
 	Title       string   `json:"title"`                // 首次导入的标题，可为空。
 	Tags        []string `json:"tags"`                 // 首次导入的标签，可为空。
+	Builtin     map[string]any `json:"builtin"`        // 首次导入的内置元数据，可为空。
+	Metadata    map[string]any `json:"metadata"`       // 首次导入的自定义元数据，可为空。
 	Acknowledge bool     `json:"acknowledge"`          // 换版时确认旧版本修订不会自动继承。
 }
 
@@ -135,7 +139,13 @@ func validUploadManifest(m UploadManifest, maxBytes int64) error {
 	if (m.BatchID != "" && (!kbUUID(m.BatchID) || m.BatchItem < 1 || m.BatchItem > BatchLimit)) || (m.BatchID == "" && m.BatchItem != 0) {
 		return ErrValidation
 	}
-	if m.DocumentID != "" && (!kbUUID(m.DocumentID) || m.Title != "" || len(m.Tags) != 0 || m.BatchID != "") {
+	if m.DocumentID != "" && (!kbUUID(m.DocumentID) || m.Title != "" || len(m.Tags) != 0 || len(m.Builtin) != 0 || len(m.Metadata) != 0 || m.BatchID != "") {
+		return ErrValidation
+	}
+	if len(m.Builtin) > 4 || len(m.Metadata) > MaxMetadataAttributesPerDocument || !utf8.ValidString(m.Filename) {
+		return ErrValidation
+	}
+	if encoded, err := json.Marshal(struct{ Builtin, Metadata map[string]any }{m.Builtin, m.Metadata}); err != nil || len(encoded) > 8<<10 {
 		return ErrValidation
 	}
 	for _, h := range m.Hashes {
@@ -210,6 +220,9 @@ func (s *DocumentService) StartUpload(ctx context.Context, secret string, scope 
 		u, err = r.FindUploadSession(ctx, scope, actor.ID, fingerprint, now())
 		if errors.Is(err, ErrNotFound) {
 			_, err = uploadTarget(ctx, r, scope, actor.ID, m)
+			if err == nil && m.DocumentID == "" {
+				err = s.validateUploadMetadataDefaults(ctx, r, scope, actor.ID, m)
+			}
 		}
 		return err
 	})
@@ -262,6 +275,33 @@ func (s *DocumentService) StartUpload(ctx context.Context, secret string, scope 
 		return UploadProgress{}, err
 	}
 	return s.uploadProgress(ctx, u)
+}
+
+func (s *DocumentService) validateUploadMetadataDefaults(ctx context.Context, reader KBReader, scope DocumentScope, actor string, manifest UploadManifest) error {
+	if !s.MetadataFilteringEnabled && (len(manifest.Metadata) > 0 || hasUserBuiltinMetadata(manifest.Builtin)) {
+		return ErrSearchUnavailable
+	}
+	if !s.MetadataFilteringEnabled {
+		return nil
+	}
+	metadata, builtin := cloneMetadataMap(manifest.Metadata), cloneMetadataMap(manifest.Builtin)
+	if manifest.BatchID != "" {
+		batch, err := uploadBatch(ctx, reader, scope, actor, manifest)
+		if err != nil {
+			return err
+		}
+		metadata = mergeMetadataDefaults(batch.Meta.Metadata, metadata)
+		builtin = mergeMetadataDefaults(batch.Meta.Builtin, builtin)
+	}
+	schema, err := reader.MetadataSchema(ctx, scope.Space, scope.KB)
+	if err != nil {
+		return err
+	}
+	document := Document{Scope: scope, SourceType: "upload", CreatedAt: now()}
+	if _, err := normalizeBuiltinMetadata(document, &builtin); err != nil {
+		return err
+	}
+	return validateDocumentMetadata(schema, metadata)
 }
 
 func (s *DocumentService) uploadProgress(ctx context.Context, u UploadSession) (UploadProgress, error) {

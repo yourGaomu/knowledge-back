@@ -183,8 +183,10 @@ func adminSpaceDTO(s governance.AdminSpace) adminSpaceResponse {
 	return item
 }
 
-func meDTO(i governance.Identity, documents, search bool, mcpAvailable ...bool) meResponse {
-	mcpEnabled := len(mcpAvailable) > 0 && mcpAvailable[0]
+func meDTO(i governance.Identity, documents, search bool, features ...bool) meResponse {
+	mcpEnabled := len(features) > 0 && features[0]
+	metadataEnabled := search && len(features) > 1 && features[1]
+	modelsEnabled := len(features) > 2 && features[2] && i.AuthMethod == governance.AuthMethodSession
 	items := make([]membershipResponse, 0, len(i.Memberships))
 	for _, m := range i.Memberships {
 		// 1. 先下发所有已注册治理接口都支持的只读基础权限。
@@ -201,16 +203,25 @@ func meDTO(i governance.Identity, documents, search bool, mcpAvailable ...bool) 
 			if m.Role != governance.Viewer {
 				permissions = append(permissions, "doc.create", "doc.retry", "doc.download", "doc.new_version", "doc.reparse", "batch.manage")
 				permissions = append(permissions, "chunk.edit", "chunk.toggle")
+				if metadataEnabled {
+					permissions = append(permissions, "doc.edit_metadata")
+				}
 			}
 		}
 		// 3. 空间管理和审计查询权限遵循 Owner/Admin 边界；未注册的模型和 MCP 工具权限仍不下发。
 		if m.Role == governance.Owner || m.Role == governance.Admin {
 			permissions = append(permissions, "member.manage", "kb.create", "kb.manage_access", "audit.view")
+			if metadataEnabled {
+				permissions = append(permissions, "schema.manage")
+			}
 			if mcpEnabled {
 				permissions = append(permissions, "mcp.manage")
 			}
+			if modelsEnabled {
+				permissions = append(permissions, "model.view", "model.manage", "kb.update_settings")
+			}
 			if documents {
-				permissions = append(permissions, "doc.withdraw")
+				permissions = append(permissions, "doc.withdraw", "doc.delete")
 				if search {
 					permissions = append(permissions, "doc.restore")
 				}
@@ -219,7 +230,11 @@ func meDTO(i governance.Identity, documents, search bool, mcpAvailable ...bool) 
 		items = append(items, membershipResponse{Space: spaceDTO(m.Space), Role: m.Role, Permissions: permissions})
 	}
 	u := i.User
-	return meResponse{User: userResponse{userRef: userRef{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName}, Status: u.Status, PlatformRole: u.Role, CreatedAt: u.CreatedAt.UTC(), LastLoginAt: u.LastLoginAt}, Memberships: items, CSRFToken: governance.CSRFToken(i.Secret)}
+	csrfToken := ""
+	if i.AuthMethod == governance.AuthMethodSession {
+		csrfToken = governance.CSRFToken(i.Secret)
+	}
+	return meResponse{User: userResponse{userRef: userRef{ID: u.ID, Email: u.Email, DisplayName: u.DisplayName}, Status: u.Status, PlatformRole: u.Role, CreatedAt: u.CreatedAt.UTC(), LastLoginAt: u.LastLoginAt}, Memberships: items, CSRFToken: csrfToken}
 }
 
 func adminUserDTO(u governance.AdminUser) adminUserResponse {

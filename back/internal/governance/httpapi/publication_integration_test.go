@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
+	"myai-knowledge/internal/credentialcrypt"
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/governance/httpapi"
 	"myai-knowledge/internal/governance/pgstore"
@@ -27,6 +29,16 @@ import (
 type testPublicationIndex struct {
 	target string                                                                       // 模拟物理索引身份。
 	write  func(governance.DocumentVersion, int64, []governance.PublicationChunk) error // 记录批次并注入错误。
+}
+
+type testMetadataProjectionIndex struct {
+	target string                                            // 模拟已绑定的 BM25 物理索引身份。
+	write  func(governance.DocumentMetadataProjection) error // 检查投影并注入并发状态变化。
+}
+
+func (s testMetadataProjectionIndex) Destination() string { return s.target }
+func (s testMetadataProjectionIndex) WriteDocumentMetadataProjection(_ context.Context, job governance.DocumentMetadataProjection) error {
+	return s.write(job)
 }
 
 func (s testPublicationIndex) Destination() string { return s.target }
@@ -45,7 +57,7 @@ type publicationFixture struct {
 	owner  session                     // 已完成激活的空间 Owner。
 }
 
-func newPublicationFixture(t *testing.T) publicationFixture {
+func newPublicationFixture(t *testing.T, vaults ...*credentialcrypt.Vault) publicationFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	t.Cleanup(cancel)
@@ -53,14 +65,14 @@ func newPublicationFixture(t *testing.T) publicationFixture {
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	svc, err := governance.NewService(store)
+	svc, err := governance.NewServiceWithVectorProfile(store, "", vaults...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.Bootstrap(ctx, "publication@example.test", testPassword); err != nil {
 		t.Fatal(err)
 	}
-	docs := &governance.DocumentService{Auth: svc, Objects: testDocumentObjects{}}
+	docs := &governance.DocumentService{Auth: svc, Objects: testDocumentObjects{}, MetadataFilteringEnabled: true}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	h := httpserver.New(logger)
 	if err := httpapi.Register(h, svc, origin, logger, docs, nil); err != nil {
@@ -154,7 +166,7 @@ func TestPostgresPublicationRetryAndReadState(t *testing.T) {
 			saved = slices.Clone(rows)
 			return errors.New("模拟部分 Bulk 写入")
 		case 2:
-			if seq != 1 || v.ID != version || !slices.Equal(rows, saved) {
+			if seq != 1 || v.ID != version || !reflect.DeepEqual(rows, saved) {
 				t.Fatal("重试没有复用首批写入身份和内容")
 			}
 		case 3:
@@ -192,7 +204,7 @@ func TestPostgresPublicationRetryAndReadState(t *testing.T) {
 		t.Fatal("发布失败日志缺少关联标识或未脱敏")
 	}
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_publications WHERE attempt_id=? AND next_at>now()`, first)
-	ids, err := f.store.PendingPublications(f.ctx, index.target, "", "", 10)
+	ids, err := f.store.PendingPublications(f.ctx, index.target, "", "", false, 10)
 	if err != nil || len(ids) != 0 {
 		t.Fatalf("重试尚未到期或序号已被占用：%v / %v", ids, err)
 	}
@@ -200,7 +212,7 @@ func TestPostgresPublicationRetryAndReadState(t *testing.T) {
 	expect(t, call(f.h, "GET", kb+"/documents?publish_state=published", "", &f.owner, ""), 200, `"items":[]`)
 	// 2. 用同一任务重试。首批刷新后仅增加检查点，末批后才原子可见。
 	f.exec(t, `UPDATE knowledge_publications SET next_at=now()-interval '1 second' WHERE attempt_id=?`, first)
-	ids, err = f.store.PendingPublications(f.ctx, index.target, "", "", 10)
+	ids, err = f.store.PendingPublications(f.ctx, index.target, "", "", false, 10)
 	if err != nil || !slices.Equal(ids, []string{first}) {
 		t.Fatalf("到期任务不符：%v / %v", ids, err)
 	}
@@ -225,6 +237,52 @@ func TestPostgresPublicationRetryAndReadState(t *testing.T) {
 	run(first)
 	run(second)
 	f.state(t, second, "completed", "", 2, 1, 2)
+}
+
+func TestPostgresMetadataProjectionExpiredLeaseCannotMarkSynced(t *testing.T) {
+	// 1. 准备已发布文档及过滤 Schema，确保 PATCH 会登记真实 PostgreSQL 投影任务。
+	f := newPublicationFixture(t)
+	kb := f.makeKB(t, "元数据租约库", false)
+	schema := call(f.h, "PUT", kb+"/metadata-fields", `{"expected_schema_version":1,"fields":[{"key":"department","label":"部门","type":"keyword","required":false,"filterable":true}]}`, &f.owner, origin)
+	expect(t, schema, 200, `"version":2`)
+	documentID, _, attemptID := f.prepare(t, kb, "元数据租约", &f.owner, 1)
+	publisher := governance.PublicationWorker{Auth: f.svc, Logger: f.logger, Index: testPublicationIndex{
+		target: "bm25_fixture:uuid1", write: func(governance.DocumentVersion, int64, []governance.PublicationChunk) error { return nil },
+	}}
+	if err := publisher.Handle(f.ctx, publicationTask(governance.PublicationTask, attemptID)); err != nil {
+		t.Fatalf("文档初次发布失败：%v", err)
+	}
+	patch := call(f.h, "PATCH", kb+"/documents/"+documentID,
+		`{"metadata":{"department":"财务"},"expected_metadata_version":1}`, &f.owner, origin)
+	expect(t, patch, 200, `"metadata_version":2`)
+	var projectionID string
+	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT attempt_id FROM knowledge_document_metadata_projections WHERE document_id=?`, documentID).Row().Scan(&projectionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 模拟索引写入期间另一个 Worker 接管租约；旧 Worker 完成时不得确认新租约。
+	replacementLease := uuid.NewString()
+	index := testMetadataProjectionIndex{target: "bm25_fixture:uuid1", write: func(job governance.DocumentMetadataProjection) error {
+		if job.MetadataVersion != 2 || job.MetadataSchemaVersion != 2 || len(job.Chunks) != 1 {
+			t.Fatalf("投影未绑定当前元数据快照：version=%d schema=%d chunks=%d", job.MetadataVersion, job.MetadataSchemaVersion, len(job.Chunks))
+		}
+		return f.store.DB.WithContext(f.ctx).Exec(`UPDATE knowledge_document_metadata_projections SET lease_id=?,lease_until=now()+interval '5 minutes' WHERE attempt_id=?`, replacementLease, job.ID).Error
+	}}
+	worker := governance.DocumentMetadataProjectionWorker{Auth: f.svc, Index: index, Logger: f.logger}
+	task := asynq.NewTask(governance.DocumentMetadataProjectionTask, []byte(fmt.Sprintf(`{"attempt_id":%q}`, projectionID)))
+	if err := worker.Handle(f.ctx, task); err != nil {
+		t.Fatalf("过期租约处理应无副作用地结束：%v", err)
+	}
+
+	// 3. 数据库状态必须保持待同步，并保留新 Worker 的租约供其继续收敛。
+	var metadataSync, savedLease string
+	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT d.metadata_sync,p.lease_id::text FROM knowledge_documents d
+	    JOIN knowledge_document_metadata_projections p ON p.document_id=d.id WHERE d.id=?`, documentID).Row().Scan(&metadataSync, &savedLease); err != nil {
+		t.Fatal(err)
+	}
+	if metadataSync != "pending" || savedLease != replacementLease {
+		t.Fatalf("过期租约错误地完成了投影：metadata_sync=%s lease=%s", metadataSync, savedLease)
+	}
 }
 
 func TestPostgresPublicationLeaseAndAuthorization(t *testing.T) {
@@ -309,9 +367,8 @@ func TestPublicationLive(t *testing.T) {
 		defer res.Body.Close()
 		return res.StatusCode
 	}
-	mapping := `{"settings":{"number_of_shards":1,"number_of_replicas":0},"aliases":{"` + alias + `":{}},"mappings":{"dynamic":"strict","properties":{"space_id":{"type":"keyword"},"kb_id":{"type":"keyword"},"version_id":{"type":"keyword"},"text":{"type":"text","analyzer":"cjk","similarity":"BM25"},"chunk_revision":{"type":"integer"},"visible_from":{"type":"long"},"visible_to":{"type":"long"}}}}`
-	if status := request(f.ctx, "PUT", "/"+name, mapping); status != 200 {
-		t.Fatalf("创建隔离索引失败：%d", status)
+	if err := b.CreateIndex(f.ctx); err != nil {
+		t.Fatalf("按正式映射创建隔离索引失败：%v", err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -320,6 +377,9 @@ func TestPublicationLive(t *testing.T) {
 			t.Errorf("清理隔离索引失败：%d", status)
 		}
 	})
+	if status := request(f.ctx, "PUT", "/"+name+"/_alias/"+alias, "{}"); status != 200 {
+		t.Fatalf("创建隔离索引别名失败：%d", status)
+	}
 	publisher, err := b.BindPublisher(f.ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -337,6 +397,9 @@ func TestPublicationLive(t *testing.T) {
 
 	// 2. 上传走正式 REST 和解析提交；真实 Redis 只投递尝试 ID。
 	kb := f.makeKB(t, "真实发布联调", false)
+	expect(t, call(f.h, "PUT", kb+"/metadata-fields",
+		`{"expected_schema_version":1,"fields":[{"key":"department","label":"部门","type":"keyword","required":false,"filterable":true}]}`,
+		&f.owner, origin), 200, `"version":2`)
 	doc, version, id := f.prepare(t, kb, "真实索引", &f.owner, 2)
 	queueConfig := asynq.RedisClientOpt{Addr: redis}
 	queue := asynq.NewClient(queueConfig)
@@ -391,7 +454,26 @@ func TestPublicationLive(t *testing.T) {
 	res := call(h, "POST", f.space+"/search", searchBody(kb), &f.owner, origin)
 	expect(t, res, 200, `"returned":2`)
 	expect(t, res, 200, `"text":"reimbursement fixture"`)
-	// 2.2 在同一隔离物理索引测试多库快照：另一个库的高序号不得提前暴露本库投影。
+	// 2.2 只改元数据并消费持久化投影任务，验证真实 BM25 过滤变化且原版本仍可召回。
+	path := kb + "/documents/" + doc
+	expect(t, call(h, "PATCH", path, `{"metadata":{"department":"财务"},"expected_metadata_version":1}`, &f.owner, origin),
+		200, `"metadata_version":2`)
+	var metadataJob string
+	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT attempt_id FROM knowledge_document_metadata_projections WHERE document_id=?`, doc).Row().Scan(&metadataJob); err != nil {
+		t.Fatal(err)
+	}
+	metadataWorker := governance.DocumentMetadataProjectionWorker{Auth: f.svc, Logger: f.logger, Index: publisher}
+	if err := metadataWorker.Handle(f.ctx, publicationTask(governance.DocumentMetadataProjectionTask, metadataJob)); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_documents WHERE id=? AND metadata_sync='synced'`, doc)
+	filtered := strings.TrimSuffix(searchBody(kb), "}") + `,"filters":{"metadata":[{"key":"department","op":"eq","value":"财务"}]}}`
+	res = call(h, "POST", f.space+"/search", filtered, &f.owner, origin)
+	expect(t, res, 200, `"returned":2`)
+	expect(t, res, 200, `"version_id":"`+version+`"`)
+	expect(t, call(h, "POST", f.space+"/search", strings.Replace(filtered, "财务", "研发", 1), &f.owner, origin), 200, `"hits":[]`)
+
+	// 2.3 在同一隔离物理索引测试多库快照：另一个库的高序号不得提前暴露本库投影。
 	secondKB, later, future := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	if err := b.BulkIndex(f.ctx, []opensearch.Projection{
 		{ID: later, SpaceID: scope.Space, KBID: secondKB, VersionID: uuid.NewString(), Text: "reimbursement fixture", VisibleFrom: 2},
@@ -404,10 +486,9 @@ func TestPublicationLive(t *testing.T) {
 		slices.ContainsFunc(multi, func(x governance.SearchCandidate) bool { return x.ID == future }) {
 		t.Fatalf("多库召回未使用独立发布序号：%v / %v", multi, err)
 	}
-	// 2.3 真实换版分两阶段刷新；切换前只召回旧版，切换后旧版连 Top-K 都不占用。
+	// 2.4 真实换版分两阶段刷新；切换前只召回旧版，切换后旧版连 Top-K 都不占用。
 	stop()
 	<-dispatched
-	path := kb + "/documents/" + doc
 	replacement, attempt := f.queueReplacement(t, path, "真实换版原件")
 	f.parseReplacement(t, attempt, "updated reimbursement guidance")
 	task := publicationTask(governance.PublicationTask, attempt)
@@ -420,7 +501,7 @@ func TestPublicationLive(t *testing.T) {
 	}
 	res = call(h, "POST", f.space+"/search", searchBody(kb), &f.owner, origin)
 	expect(t, res, 200, `"version_id":"`+replacement+`"`)
-	// 2.4 旧发布消息不能用低写版本盖掉已关闭的旧版区间。
+	// 2.5 旧发布消息不能用低写版本盖掉已关闭的旧版区间。
 	var oldChunk string
 	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT id FROM knowledge_document_chunks WHERE version_id=? AND ordinal=1`, version).Row().Scan(&oldChunk); err != nil {
 		t.Fatal(err)
@@ -432,12 +513,12 @@ func TestPublicationLive(t *testing.T) {
 	if err != nil || len(after) != 2 || slices.ContainsFunc(after, func(x governance.SearchCandidate) bool { return x.ID == oldChunk }) {
 		t.Fatalf("关闭后的历史版本仍占候选：%v %v", after, err)
 	}
-	// 2.5 未清理索引即撤下，召回与权威回查都应排除该版本。
+	// 2.6 未清理索引即撤下，召回与权威回查都应排除该版本。
 	expect(t, call(h, "POST", path+"/withdraw", `{"reason":"隔离测试撤下"}`, &f.owner, origin), 200, `"publish_state":"withdrawn"`)
 	res = call(h, "POST", f.space+"/search", searchBody(kb), &f.owner, origin)
 	expect(t, res, 200, `"hits":[]`)
 	expect(t, res, 200, `"bm25":1`)
-	// 2.6 恢复必须等待清理完成，清理写入去除正文并挡住迟到的发布。
+	// 2.7 恢复必须等待清理完成，清理写入去除正文并挡住迟到的发布。
 	var cleanupID, restoreID, replacementChunk string
 	for _, row := range []struct {
 		query string  // 从隔离 PostgreSQL 读取权威任务或切片 UUID。
@@ -490,7 +571,7 @@ func TestPublicationLive(t *testing.T) {
 	if err != nil || source.StatusCode != 200 || bytes.Contains(data, []byte(`"text"`)) || bytes.Contains(data, []byte(`"visible_from"`)) {
 		t.Fatal("撤下屏障未移除正文与可见区间")
 	}
-	// 2.7 恢复沿用原版本和片段，旧清理不能覆盖新写版本。
+	// 2.8 恢复沿用原版本和片段，旧清理不能覆盖新写版本。
 	if err := worker.Handle(f.ctx, restore); err != nil {
 		t.Fatal(err)
 	}
@@ -508,8 +589,8 @@ func TestPublicationLive(t *testing.T) {
 	if status := request(f.ctx, "DELETE", "/"+name, ""); status != 200 {
 		t.Fatalf("删除隔离索引失败：%d", status)
 	}
-	if status := request(f.ctx, "PUT", "/"+name, mapping); status != 200 {
-		t.Fatalf("重建隔离索引失败：%d", status)
+	if err := b.CreateIndex(f.ctx); err != nil {
+		t.Fatalf("重建隔离索引失败：%v", err)
 	}
 	v := governance.DocumentVersion{Scope: scope, ID: version, WriteEpoch: 1 << 48}
 	if err := publisher.WritePublication(f.ctx, v, 1, []governance.PublicationChunk{{ID: uuid.NewString(), Ordinal: 1, Text: "reimbursement fixture"}}); err == nil {

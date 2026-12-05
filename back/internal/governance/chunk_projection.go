@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -24,15 +25,13 @@ type ChunkProjection struct {
 }
 
 type ChunkProjectionStore interface {
-	// LoadChunkProjection 返回仍可投影的指定尝试，否则返回 ErrNotFound。
-	LoadChunkProjection(context.Context, string, string, time.Time) (ChunkProjection, error)
 	// FinishChunkProjection 按尝试 UUID 确认成功或设置重试，不覆盖新任务。
 	FinishChunkProjection(context.Context, string, *time.Time) error
 }
 
 type ChunkProjectionSource interface {
 	// PendingChunkProjections 分页获取 BM25/向量目标和 Profile 匹配的到期任务 UUID。
-	PendingChunkProjections(context.Context, string, string, string, int) ([]string, error)
+	PendingChunkProjections(ctx context.Context, target, vectorTarget, profileHash string, perKB bool, limit int) ([]string, error)
 }
 
 type ChunkProjectionIndex interface {
@@ -42,10 +41,11 @@ type ChunkProjectionIndex interface {
 }
 
 type ChunkProjectionWorker struct {
-	Auth   *Service               // 治理事务入口。
-	Index  ChunkProjectionIndex   // 已校验的物理索引适配器。
-	Vector VectorPublicationIndex // 可选的向量索引修订投影。
-	Logger *slog.Logger           // 统一日志工厂记录器。
+	Auth          *Service                 // 治理事务入口。
+	Index         ChunkProjectionIndex     // 已校验的物理索引适配器。
+	Vector        VectorPublicationIndex   // 可选的向量索引修订投影。
+	VectorFactory VectorMaintenanceFactory // 每库活动向量索引写入端口，可选。
+	Logger        *slog.Logger             // 统一日志工厂记录器。
 }
 
 // Handle 仅使用任务 UUID 回查当前代次；重复写入同代次不会改变结果。
@@ -70,11 +70,7 @@ func (w ChunkProjectionWorker) Handle(ctx context.Context, task *asynq.Task) err
 	bounded, cancel := context.WithTimeout(ctx, 55*time.Second)
 	writeErr := w.Index.WriteChunkProjection(bounded, p)
 	if writeErr == nil && p.VectorTarget != "" {
-		if w.Vector == nil || p.VectorTarget != w.Vector.Destination() || p.VectorProfileHash != w.Vector.ProfileHash() {
-			writeErr = errors.New("切片向量投影目标或 Profile 已改变")
-		} else {
-			writeErr = w.Vector.WriteChunkProjection(bounded, p)
-		}
+		writeErr = w.writeVectorChunkProjection(bounded, p)
 	}
 	cancel()
 	var next *time.Time
@@ -83,10 +79,66 @@ func (w ChunkProjectionWorker) Handle(ctx context.Context, task *asynq.Task) err
 		next = &at
 		_ = w.failure("切片索引同步未确认", job.ID, p.Request, writeErr)
 	}
-	if err := w.Auth.store.InWrite(ctx, func(tx Tx) error { return tx.FinishChunkProjection(ctx, job.ID, next) }); err != nil {
+	if err := w.Auth.store.InWrite(ctx, func(tx Tx) error {
+		// 3. 只有仍属于当前库目标和修订的尝试才可确认成功。
+		if next == nil && p.VectorTarget != "" {
+			current, err := tx.LoadChunkProjection(ctx, p.ID, p.Target, now())
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(current, p) {
+				return nil
+			}
+		}
+		return tx.FinishChunkProjection(ctx, job.ID, next)
+	}); err != nil {
 		return w.failure("保存切片同步结果失败", job.ID, p.Request, err)
 	}
 	return nil
+}
+
+func (w ChunkProjectionWorker) writeVectorChunkProjection(ctx context.Context, p ChunkProjection) error {
+	// 1. 停用仅写物理屏障。它不需要远程模型或当前外发授权。
+	if p.Chunk.Disabled {
+		index, err := openActiveVectorMaintenance(ctx, w.Auth, w.VectorFactory, p.Version.Scope, p.VectorTarget, p.VectorProfileHash)
+		if err != nil {
+			return err
+		}
+		if index != nil {
+			return index.WriteChunkProjection(ctx, p)
+		}
+	}
+	if !p.Chunk.Disabled {
+		active, err := activeVectorForTask(ctx, w.Auth, w.VectorFactory, p.Version.Scope, p.VectorTarget, p.VectorProfileHash)
+		if err != nil {
+			return err
+		}
+		if active != nil {
+			// 2. 修订由系统维护任务收敛，真正发出切片前仍须核对活动 Profile 和当前内容。
+			call := vectorWriteCall{auth: w.Auth, scope: p.Version.Scope, active: *active, check: func(ctx context.Context, r KBReader) error {
+				current, err := r.LoadChunkProjection(ctx, p.ID, p.Target, now())
+				if err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(current, p) {
+					return ErrEgressNotAuthorized
+				}
+				return nil
+			}}
+			callCtx, index, err := call.open(ctx, w.VectorFactory)
+			if err != nil {
+				return err
+			}
+			return index.WriteChunkProjection(callCtx, p)
+		}
+	}
+	if w.Vector == nil || p.VectorTarget != w.Vector.Destination() || p.VectorProfileHash != w.Vector.ProfileHash() {
+		return ErrVectorUnavailable
+	}
+	return w.Vector.WriteChunkProjection(ctx, p)
 }
 
 // Dispatch 从 PostgreSQL 扫描到期尝试，只把尝试 UUID 提交到发布队列。
@@ -99,7 +151,7 @@ func (w ChunkProjectionWorker) Dispatch(ctx context.Context, source ChunkProject
 		if w.Vector != nil {
 			vectorTarget, profileHash = w.Vector.Destination(), w.Vector.ProfileHash()
 		}
-		ids, err := source.PendingChunkProjections(bounded, w.Index.Destination(), vectorTarget, profileHash, 32)
+		ids, err := source.PendingChunkProjections(bounded, w.Index.Destination(), vectorTarget, profileHash, w.VectorFactory != nil, 32)
 		if err != nil && ctx.Err() == nil {
 			_ = w.failure("扫描切片同步任务失败", "", "", err)
 		}

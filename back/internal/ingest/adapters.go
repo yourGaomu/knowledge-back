@@ -204,6 +204,23 @@ func NewOpenSandboxParser(config OpenSandboxConfig) (*OpenSandboxParser, error) 
 
 // Parse 创建、上传、执行、下载并销毁一次性沙盒；执行期间不会自动切换到 gRPC。
 func (p *OpenSandboxParser) Parse(ctx context.Context, name string, content []byte) ([]Block, error) {
+	// 1. 执行沙盒内的文本解析并验证 IR。
+	payload, err := p.runTask(ctx, name, content, 12<<20)
+	if err != nil {
+		return nil, err
+	}
+	response := &parserv1.ParseResponse{}
+	if err := proto.Unmarshal(payload, response); err != nil {
+		return nil, errors.New("沙盒解析结果格式无效")
+	}
+	if len(response.GetBlocks()) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "未提取到可切分的文本")
+	}
+	return blocksFromProto(response), nil
+}
+
+func (p *OpenSandboxParser) runTask(ctx context.Context, name string, content []byte, maxResult int64, options ...string) ([]byte, error) {
+	// 1. 限定原件大小，创建默认禁止出站的一次性沙盒。
 	if len(content) == 0 || len(content) > MaxFileBytes {
 		return nil, status.Error(codes.InvalidArgument, "文件为空或超出大小限制")
 	}
@@ -238,7 +255,9 @@ func (p *OpenSandboxParser) Parse(ctx context.Context, name string, content []by
 	if err := sandbox.UploadFile(ctx, bytes.NewReader(content), opensandbox.UploadFileOptions{FileName: "input.bin", Metadata: opensandbox.FileMetadata{Path: inputPath}}); err != nil {
 		return nil, err
 	}
-	execution, err := sandbox.RunCommandWithOpts(ctx, opensandbox.RunCommandRequest{Argv: []string{"python", p.config.Task, "--input", inputPath, "--filename", name, "--output", outputPath}, Cwd: "/", Timeout: p.config.Timeout.Milliseconds()}, nil)
+	// 2. 参数通过 argv 传递；脚本只读取当前临时目录的原件。
+	args := append([]string{"python", p.config.Task, "--input", inputPath, "--filename", name, "--output", outputPath}, options...)
+	execution, err := sandbox.RunCommandWithOpts(ctx, opensandbox.RunCommandRequest{Argv: args, Cwd: "/", Timeout: p.config.Timeout.Milliseconds()}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -248,26 +267,20 @@ func (p *OpenSandboxParser) Parse(ctx context.Context, name string, content []by
 		}
 		return nil, errors.New("沙盒解析任务失败")
 	}
+	// 3. 只下载有大小限制的 Protobuf 派生产物，按调用类型交由上层解码。
 	reader, err := sandbox.DownloadFile(ctx, outputPath, "")
 	if err != nil {
 		return nil, err
 	}
 	defer reader.Close()
-	payload, err := io.ReadAll(io.LimitReader(reader, (12<<20)+1))
+	payload, err := io.ReadAll(io.LimitReader(reader, maxResult+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(payload) > 12<<20 {
+	if int64(len(payload)) > maxResult {
 		return nil, errors.New("沙盒解析结果超出大小限制")
 	}
-	response := &parserv1.ParseResponse{}
-	if err := proto.Unmarshal(payload, response); err != nil {
-		return nil, errors.New("沙盒解析结果格式无效")
-	}
-	if len(response.GetBlocks()) == 0 {
-		return nil, status.Error(codes.InvalidArgument, "未提取到可切分的文本")
-	}
-	return blocksFromProto(response), nil
+	return payload, nil
 }
 
 // Check 使用最小合成文档验证 OpenSandbox、镜像入口及结果回传链路。

@@ -8,13 +8,14 @@ import (
 // RuntimeConfig 是平台管理员可查看的脱敏运行配置快照。
 // 该结构只允许放入限额、开关和资源摘要，禁止放入密码、Token、API Key 或完整内部连接串。
 type RuntimeConfig struct {
-	Upload        RuntimeUploadConfig        `json:"upload"`         // 文件上传和断点续传限制。
-	URLImport     RuntimeURLImportConfig     `json:"url_import"`     // URL 导入的抓取和安全限制。
-	Parser        RuntimeParserConfig        `json:"parser"`         // Go 到 Python/OpenSandbox 的解析摘要。
-	Search        RuntimeSearchConfig        `json:"search"`         // 当前已装配的检索投影摘要。
-	MCP           RuntimeMCPConfig           `json:"mcp"`            // 正式只读 MCP 端点及工具能力摘要。
-	ObjectStorage RuntimeObjectStorageConfig `json:"object_storage"` // 对象存储的非敏感连接摘要。
-	Queue         RuntimeQueueConfig         `json:"queue"`          // Asynq 队列并发和队列名称。
+	CredentialEncryptionConfigured bool                       `json:"credential_encryption_configured"` // 是否已加载 KEK 密钥环；不表示 BYOK 接口已启用。
+	Upload                         RuntimeUploadConfig        `json:"upload"`                           // 文件上传和断点续传限制。
+	URLImport                      RuntimeURLImportConfig     `json:"url_import"`                       // URL 导入的抓取和安全限制。
+	Parser                         RuntimeParserConfig        `json:"parser"`                           // Go 到 Python/OpenSandbox 的解析摘要。
+	Search                         RuntimeSearchConfig        `json:"search"`                           // 当前已装配的检索投影摘要。
+	MCP                            RuntimeMCPConfig           `json:"mcp"`                              // 正式只读 MCP 端点及工具能力摘要。
+	ObjectStorage                  RuntimeObjectStorageConfig `json:"object_storage"`                   // 对象存储的非敏感连接摘要。
+	Queue                          RuntimeQueueConfig         `json:"queue"`                            // Asynq 队列并发和队列名称。
 }
 
 // RuntimeMCPConfig 描述正式 Streamable HTTP MCP 能力，不包含任何凭证或内部连接地址。

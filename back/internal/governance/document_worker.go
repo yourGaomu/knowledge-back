@@ -124,7 +124,7 @@ func (w DocumentWorker) Handle(ctx context.Context, task *asynq.Task) (result er
 	return nil
 }
 
-func canProcessDocument(ctx context.Context, tx Tx, actor User, scope DocumentScope) (bool, error) {
+func canProcessDocument(ctx context.Context, tx KBReader, actor User, scope DocumentScope) (bool, error) {
 	if actor.Status != Active {
 		return false, nil
 	}

@@ -21,6 +21,9 @@ type auditRequestMetadataKey struct{}
 type AuditRequestMetadata struct {
 	IP        string // 经 RemoteAddr 校验的客户端 IP；不能直接信任转发头。
 	UserAgent string // 移除控制字符且限制为 512 字节的客户端标识。
+	ActorType string // 可选认证主体类型；浏览器会话留空并按 user 记录。
+	ActorRef  string // API Token 认证时使用 Token UUID，不是密钥或摘要。
+	ActorName string // API Token 名称的安全审计快照，不包含凭证内容。
 }
 
 // WithAuditRequestMetadata 将已清理的 HTTP 来源信息放入当前请求上下文。
@@ -42,6 +45,16 @@ func WithAuditRequestMetadata(ctx context.Context, ip, userAgent string) context
 func AuditMetadataFromContext(ctx context.Context) AuditRequestMetadata {
 	metadata, _ := ctx.Value(auditRequestMetadataKey{}).(AuditRequestMetadata)
 	return metadata
+}
+
+// WithAuditIdentity 将已通过权威会话查询的 API Token 身份写入当前请求审计元数据。
+func WithAuditIdentity(ctx context.Context, identity Identity) context.Context {
+	if identity.AuthMethod != AuthMethodAPIToken || identity.APITokenID == "" {
+		return ctx
+	}
+	metadata := AuditMetadataFromContext(ctx)
+	metadata.ActorType, metadata.ActorRef, metadata.ActorName = "api_token", identity.APITokenID, identity.APITokenName
+	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
 }
 
 var ErrAuditCursor = errors.New("invalid_audit_cursor")
@@ -106,22 +119,36 @@ type MCPCallStats struct {
 
 var auditActions = []AuditActionDef{
 	{Action: "account.update", Label: "账号设置变更", Group: "平台管理"},
+	{Action: "api_token.create", Label: "创建管理 API Token", Group: "个人安全"},
+	{Action: "api_token.revoke", Label: "撤销管理 API Token", Group: "个人安全"},
 	{Action: "batch.close", Label: "关闭批次", Group: "文档管理"},
 	{Action: "batch.create", Label: "创建批次", Group: "文档管理"},
 	{Action: "batch.retry_failed", Label: "重试失败批次", Group: "文档管理"},
 	{Action: "chunk.disable", Label: "停用切片", Group: "切片管理"},
 	{Action: "chunk.edit", Label: "修订切片", Group: "切片管理"},
 	{Action: "chunk.enable", Label: "启用切片", Group: "切片管理"},
+	{Action: "doc.import_text", Label: "粘贴文本导入文档", Group: "文档管理"},
 	{Action: "doc.import_url", Label: "通过链接导入文档", Group: "文档管理"},
+	{Action: "doc.metadata.update", Label: "修改文档元数据", Group: "文档管理"},
 	{Action: "doc.new_version", Label: "创建文档新版本", Group: "文档管理"},
 	{Action: "doc.reparse", Label: "重新解析文档", Group: "文档管理"},
 	{Action: "doc.restore", Label: "恢复文档", Group: "文档管理"},
 	{Action: "doc.retry", Label: "重试文档处理", Group: "文档管理"},
 	{Action: "doc.upload", Label: "上传文档", Group: "文档管理"},
 	{Action: "doc.withdraw", Label: "撤下文档", Group: "文档管理"},
+	{Action: "doc.delete", Label: "删除文档", Group: "文档管理"},
 	{Action: "kb.access.self_grant", Label: "管理员自授知识库权限", Group: "知识库管理"},
 	{Action: "kb.access.update", Label: "更新知识库授权", Group: "知识库管理"},
 	{Action: "kb.create", Label: "创建知识库", Group: "知识库管理"},
+	{Action: "kb.metadata_schema.update", Label: "修改元数据字段定义", Group: "知识库管理"},
+	{Action: "kb.rerank.update", Label: "修改知识库重排", Group: "知识库管理"},
+	{Action: "kb.graph.update", Label: "修改知识库图谱抽取", Group: "知识库管理"},
+	{Action: "kb.graph.reserve", Label: "授权图谱抽取并预留预算", Group: "模型与外发"},
+	{Action: "kb.graph.call", Label: "图谱抽取模型调用结果", Group: "模型与外发"},
+	{Action: "kb.embedding.rebuild.request", Label: "提交向量索引重建", Group: "知识库管理"},
+	{Action: "kb.embedding.rebuild.cancel", Label: "取消向量索引重建", Group: "知识库管理"},
+	{Action: "kb.embedding.rebuild.activate", Label: "切换向量索引", Group: "知识库管理"},
+	{Action: "kb.rerank.call", Label: "调用知识库重排模型", Group: "模型与外发"},
 	{Action: "kb.visibility.update", Label: "修改知识库可见性", Group: "知识库管理"},
 	{Action: "member.invite", Label: "邀请空间成员", Group: "成员管理"},
 	{Action: "member.invite.platform_admin", Label: "平台管理员邀请空间成员", Group: "成员管理"},
@@ -129,6 +156,13 @@ var auditActions = []AuditActionDef{
 	{Action: "member.invite.revoke", Label: "撤销成员邀请", Group: "成员管理"},
 	{Action: "member.remove", Label: "移除空间成员", Group: "成员管理"},
 	{Action: "member.role_change", Label: "变更成员角色", Group: "成员管理"},
+	{Action: "model.endpoint.create", Label: "登记模型端点", Group: "模型与外发"},
+	{Action: "model.endpoint.update", Label: "修改模型端点", Group: "模型与外发"},
+	{Action: "model.credential.create", Label: "创建空间模型凭证", Group: "模型与外发"},
+	{Action: "model.credential.rotate", Label: "轮换空间模型凭证", Group: "模型与外发"},
+	{Action: "model.credential.revoke", Label: "吊销空间模型凭证", Group: "模型与外发"},
+	{Action: "model.credential.verify", Label: "验证空间模型凭证", Group: "模型与外发"},
+	{Action: "model.egress.update", Label: "更新空间模型外发授权", Group: "模型与外发"},
 	{Action: "mcp.tool_call", Label: "调用只读 MCP 工具", Group: "MCP"},
 	{Action: "mcp.token.create", Label: "创建 MCP 令牌", Group: "MCP"},
 	{Action: "mcp.token.revoke", Label: "撤销 MCP 令牌", Group: "MCP"},
@@ -156,6 +190,8 @@ func AuditResourceType(action string) string {
 		return "invitation"
 	case strings.HasPrefix(action, "member."):
 		return "membership"
+	case action == "kb.graph.reserve" || action == "kb.graph.call":
+		return "chunk"
 	case strings.HasPrefix(action, "kb."):
 		return "knowledge_base"
 	case strings.HasPrefix(action, "doc."):
@@ -166,6 +202,12 @@ func AuditResourceType(action string) string {
 		return "batch"
 	case strings.HasPrefix(action, "mcp.token.") || action == "mcp.tool_call":
 		return "mcp_token"
+	case strings.HasPrefix(action, "api_token."):
+		return "api_token"
+	case strings.HasPrefix(action, "model.endpoint."):
+		return "model_endpoint"
+	case strings.HasPrefix(action, "model.credential."):
+		return "model_credential"
 	default:
 		return "space"
 	}
@@ -250,7 +292,7 @@ func validateAuditFilter(filter *AuditFilter) error {
 	if filter.KBID != "" && !kbUUID(filter.KBID) {
 		return ErrValidation
 	}
-	if filter.ResourceType != "" && !slices.Contains([]string{"account", "space", "membership", "invitation", "knowledge_base", "document", "chunk", "batch", "mcp_token"}, filter.ResourceType) {
+	if filter.ResourceType != "" && !slices.Contains([]string{"account", "space", "membership", "invitation", "knowledge_base", "document", "chunk", "batch", "mcp_token", "model_endpoint", "model_credential"}, filter.ResourceType) {
 		return ErrValidation
 	}
 	known := make(map[string]bool, len(auditActions))

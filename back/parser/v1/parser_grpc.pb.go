@@ -19,8 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Parser_Parse_FullMethodName  = "/knowledge.parser.v1.Parser/Parse"
-	Parser_Status_FullMethodName = "/knowledge.parser.v1.Parser/Status"
+	Parser_Parse_FullMethodName      = "/knowledge.parser.v1.Parser/Parse"
+	Parser_Status_FullMethodName     = "/knowledge.parser.v1.Parser/Status"
+	Parser_PreviewPDF_FullMethodName = "/knowledge.parser.v1.Parser/PreviewPDF"
 )
 
 // ParserClient is the client API for Parser service.
@@ -30,6 +31,8 @@ type ParserClient interface {
 	Parse(ctx context.Context, in *ParseRequest, opts ...grpc.CallOption) (*ParseResponse, error)
 	// 仅供受信 Go 进程检查就绪和读取脱敏计数。
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
+	// 按受信 Go 进程的授权裁决读取 PDF 总页数或渲染一个派生 PNG 页面。
+	PreviewPDF(ctx context.Context, in *PDFPreviewRequest, opts ...grpc.CallOption) (*PDFPreviewResponse, error)
 }
 
 type parserClient struct {
@@ -60,6 +63,16 @@ func (c *parserClient) Status(ctx context.Context, in *StatusRequest, opts ...gr
 	return out, nil
 }
 
+func (c *parserClient) PreviewPDF(ctx context.Context, in *PDFPreviewRequest, opts ...grpc.CallOption) (*PDFPreviewResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PDFPreviewResponse)
+	err := c.cc.Invoke(ctx, Parser_PreviewPDF_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ParserServer is the server API for Parser service.
 // All implementations must embed UnimplementedParserServer
 // for forward compatibility.
@@ -67,6 +80,8 @@ type ParserServer interface {
 	Parse(context.Context, *ParseRequest) (*ParseResponse, error)
 	// 仅供受信 Go 进程检查就绪和读取脱敏计数。
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
+	// 按受信 Go 进程的授权裁决读取 PDF 总页数或渲染一个派生 PNG 页面。
+	PreviewPDF(context.Context, *PDFPreviewRequest) (*PDFPreviewResponse, error)
 	mustEmbedUnimplementedParserServer()
 }
 
@@ -82,6 +97,9 @@ func (UnimplementedParserServer) Parse(context.Context, *ParseRequest) (*ParseRe
 }
 func (UnimplementedParserServer) Status(context.Context, *StatusRequest) (*StatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Status not implemented")
+}
+func (UnimplementedParserServer) PreviewPDF(context.Context, *PDFPreviewRequest) (*PDFPreviewResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreviewPDF not implemented")
 }
 func (UnimplementedParserServer) mustEmbedUnimplementedParserServer() {}
 func (UnimplementedParserServer) testEmbeddedByValue()                {}
@@ -140,6 +158,24 @@ func _Parser_Status_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Parser_PreviewPDF_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PDFPreviewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ParserServer).PreviewPDF(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Parser_PreviewPDF_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ParserServer).PreviewPDF(ctx, req.(*PDFPreviewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Parser_ServiceDesc is the grpc.ServiceDesc for Parser service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -154,6 +190,10 @@ var Parser_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Status",
 			Handler:    _Parser_Status_Handler,
+		},
+		{
+			MethodName: "PreviewPDF",
+			Handler:    _Parser_PreviewPDF_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

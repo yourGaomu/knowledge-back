@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,5 +150,26 @@ func fixtureMatches() []governance.SearchMatch {
 		{Passage: governance.SearchPassage{ID: "a", Text: "正文a", Revision: 3}, Score: 1},
 		{Passage: governance.SearchPassage{ID: "b", Text: "正文b", Revision: 4}, Score: 0.8},
 		{Passage: governance.SearchPassage{ID: "c", Text: "正文c", Revision: 1}, Score: 0.6},
+	}
+}
+
+func TestSearchRerankEngineBoundsUnicodeWithoutTruncatingReturnedEvidence(t *testing.T) {
+	engine, err := NewSearchRerankEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fused := fixtureMatches()
+	fused[0].Passage.Text = strings.Repeat("文", 120)
+	provider := rerankFixture(func(_ context.Context, _ string, docs []string, top int) ([]modelprovider.Reranked, error) {
+		if top != 2 || docs[0] != strings.Repeat("文", 64) || docs[1] != fused[1].Passage.Text {
+			t.Fatal("外发正文未按 Unicode 字符上限截断")
+		}
+		return []modelprovider.Reranked{{Index: 1, Score: 1}, {Index: 0, Score: 0.5}}, nil
+	})
+	cfg := governance.SearchRerankConfig{Provider: provider, Timeout: time.Second, Window: 2, MaxChars: 64}
+	out, err := engine.Rank(t.Context(), cfg, "重排样例", fused, 2, func(context.Context, []governance.SearchMatch) error { return nil })
+	if err != nil || out.Status != governance.SearchRerankApplied || out.Matches[0].Passage.ID != "b" ||
+		out.Matches[1].Passage.Text != fused[0].Passage.Text || out.Matches[1].RerankScore == nil {
+		t.Fatalf("重排丢失权威正文或排序：%s / %v", out.Status, err)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"myai-knowledge/internal/embeddingprofile"
+	"myai-knowledge/internal/governance"
 )
 
 // TestVectorLiveRecall 验证独立 OpenSearch k-NN 测试节点上的真实 Lucene 过滤。
@@ -18,7 +20,7 @@ func TestVectorLiveRecall(t *testing.T) {
 	if endpoint == "" {
 		t.Skip("尚未配置带 k-NN 的隔离 OpenSearch 实例")
 	}
-	p := VectorProfile{Provider: "openai_embeddings", Endpoint: "synthetic-endpoint:1", Model: "test", ModelVersion: uuid.NewString(), Preprocessing: "raw-v1", Dimensions: 2, Distance: "cosinesimil", Normalization: "unit_l2"}
+	p := embeddingprofile.Profile{Provider: "openai_embeddings", Endpoint: "synthetic-endpoint:1", Model: "test", ModelVersion: uuid.NewString(), Preprocessing: "raw-v1", Dimensions: 2, Distance: "cosinesimil", Normalization: "unit_l2"}
 	hash, err := p.Hash()
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +31,7 @@ func TestVectorLiveRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	var created map[string]any
-	const mapping = `{"settings":{"index.knn":true,"number_of_shards":1,"number_of_replicas":0},"mappings":{"dynamic":"strict","_meta":{"profile_hash":"PROFILE"},"properties":{"vector":{"type":"knn_vector","dimension":2,"method":{"name":"hnsw","engine":"lucene","space_type":"cosinesimil"}},"space_id":{"type":"keyword"},"kb_id":{"type":"keyword"},"version_id":{"type":"keyword"},"visible_from":{"type":"long"},"visible_to":{"type":"long"},"chunk_revision":{"type":"integer"}}}}`
+	const mapping = `{"settings":{"index.knn":true,"number_of_shards":1,"number_of_replicas":0},"mappings":{"dynamic":"strict","_meta":{"profile_hash":"PROFILE"},"properties":{"vector":{"type":"knn_vector","dimension":2,"method":{"name":"hnsw","engine":"lucene","space_type":"cosinesimil"}},"space_id":{"type":"keyword"},"kb_id":{"type":"keyword"},"version_id":{"type":"keyword"},"visible_from":{"type":"long"},"visible_to":{"type":"long"},"chunk_revision":{"type":"integer"},"tags":{"type":"keyword"},"metadata_version":{"type":"integer"},"metadata_schema_version":{"type":"integer"},"metadata_attributes":{"type":"nested","properties":{"key":{"type":"keyword"},"type":{"type":"keyword"},"value_keyword":{"type":"keyword"},"value_number":{"type":"double"},"value_date":{"type":"date","format":"strict_date"},"value_boolean":{"type":"boolean"}}}}}}`
 	if err := b.request(t.Context(), "PUT", "/"+cfg.Index, "application/json", strings.NewReader(strings.ReplaceAll(mapping, "PROFILE", hash)), &created); err != nil {
 		t.Fatal(err)
 	}
@@ -94,16 +96,28 @@ func TestVectorLiveProvisioningAndProfileBinding(t *testing.T) {
 	if endpoint == "" {
 		t.Skip("尚未配置带 k-NN 的隔离 OpenSearch 实例")
 	}
-	p := VectorProfile{Provider: "openai_embeddings", Endpoint: "synthetic-endpoint:1", Model: "test", ModelVersion: uuid.NewString(), Preprocessing: "raw-v1", Dimensions: 2, Distance: "cosinesimil", Normalization: "unit_l2"}
+	p := embeddingprofile.Profile{Provider: "openai_embeddings", Endpoint: "synthetic-endpoint:1", Model: "test", ModelVersion: uuid.NewString(), Preprocessing: "raw-v1", Dimensions: 2, Distance: "cosinesimil", Normalization: "unit_l2"}
 	hash, err := p.Hash()
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := "vec_chunks_" + hash
+	name := embeddingprofile.ShadowIndexName(hash, uuid.NewString())
 	cfg := Config{Endpoint: endpoint, Index: "bm25_chunks_vector_admin", Username: os.Getenv("KNOWLEDGE_TEST_KNN_USER"), Password: os.Getenv("KNOWLEDGE_TEST_KNN_PASSWORD")}
-	// 1. 创建仅含合成 Profile 的空物理索引，不接触 Embedding 服务或生产数据。
-	if err := CreateVectorIndex(t.Context(), cfg, p, name); err != nil {
-		t.Fatalf("隔离 OpenSearch 拒绝正式向量索引 mapping：%v", err)
+	// 1. 通过正式工厂为合成 Profile 创建独立物理代次。
+	factories, err := NewVectorRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shadows, err := NewShadowVectorIndexes(cfg, factories)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shadows.OpenShadow(t.Context(), name, name+":expected-uuid", p, nil); err == nil {
+		t.Fatal("已固定 UUID 的缺失影子索引被重新创建")
+	}
+	channel, err := shadows.OpenShadow(t.Context(), name, "", p, vectorTestEmbedder{})
+	if err != nil {
+		t.Fatalf("隔离 OpenSearch 拒绝影子索引 mapping：%v", err)
 	}
 	t.Cleanup(func() {
 		client, err := newIndexClient(Config{Endpoint: endpoint, Index: name, Username: cfg.Username, Password: cfg.Password}, vectorIndexName)
@@ -119,19 +133,71 @@ func TestVectorLiveProvisioningAndProfileBinding(t *testing.T) {
 		}
 	})
 
-	// 2. 使用正式注册工厂绑定新索引，确认完整 Profile、UUID 及 k-NN 过滤 mapping 均可读。
-	factories, err := NewVectorRegistry()
-	if err != nil {
-		t.Fatal(err)
-	}
-	channel, err := factories.Build(t.Context(), VectorOpenSearch, VectorConfig{Index: Config{Endpoint: endpoint, Index: name, Username: cfg.Username, Password: cfg.Password}, Profile: p})
-	if err != nil {
-		t.Fatalf("正式向量适配器未绑定已创建索引：%v", err)
-	}
+	// 2. 重开已建索引时复用原物理身份，重启后必须匹配固定 UUID。
 	if channel.ProfileHash() != hash || channel.Destination() == "" {
 		t.Fatalf("向量物理目标或 Profile 摘要未保留：%s / %s", channel.Destination(), channel.ProfileHash())
 	}
+	for _, expected := range []string{"", channel.Destination()} {
+		reopened, err := shadows.OpenShadow(t.Context(), name, expected, p, vectorTestEmbedder{})
+		if err != nil || reopened.Destination() != channel.Destination() {
+			t.Fatalf("重开影子索引未能复用具体物理身份：%v", err)
+		}
+	}
+	if _, err := shadows.OpenShadow(t.Context(), name, name+":different-uuid", p, nil); err == nil {
+		t.Fatal("影子索引接受了不同的已绑定 UUID")
+	}
 	if err := channel.Check(t.Context()); err != nil {
 		t.Fatalf("向量索引身份健康探针失败：%v", err)
+	}
+	// 3. 用正式写入方法刷新合成切片，低纪元的迟到写入必须无法覆盖当前投影。
+	scope := governance.DocumentScope{Space: uuid.NewString(), KB: uuid.NewString()}
+	v := governance.DocumentVersion{Scope: scope, ID: uuid.NewString(), WriteEpoch: 281474976710658}
+	chunk := governance.PublicationChunk{ID: uuid.NewString(), Ordinal: 1, Text: "synthetic backfill sample", Revision: 2, MetadataVersion: 1, MetadataSchemaVersion: 1}
+	if err := channel.WritePublication(t.Context(), v, 3, []governance.PublicationChunk{chunk}); err != nil {
+		t.Fatalf("影子索引未确认真实批次写入：%v", err)
+	}
+	v.WriteEpoch--
+	chunk.Disabled = true
+	if err := channel.WritePublication(t.Context(), v, 3, []governance.PublicationChunk{chunk}); err == nil {
+		t.Fatal("更早写入纪元覆盖了已确认的向量切片")
+	}
+	reader, err := factories.Build(t.Context(), VectorOpenSearch, VectorConfig{Index: Config{Endpoint: endpoint, Index: name, Username: cfg.Username, Password: cfg.Password}, Profile: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := VectorQuery{Space: scope.Space, Sequences: map[string]int64{scope.KB: 3}, ProfileHash: hash, Vector: []float32{1, 0}, Limit: 1}
+	hits, err := reader.Recall(t.Context(), q)
+	if err != nil || len(hits) != 1 || hits[0].ID != chunk.ID || hits[0].Revision != 2 {
+		t.Fatalf("已确认批次未保持原始可见序号和修订：%+v %v", hits, err)
+	}
+	q.Sequences[scope.KB] = 2
+	if hits, err := reader.Recall(t.Context(), q); err != nil || len(hits) != 0 {
+		t.Fatalf("切片在原发布序号前可见：%+v %v", hits, err)
+	}
+	// 4. 重放写入新纪元屏障时只有切片 ID，撤下后不再召回。恢复按再次发布的序号打开。
+	v.WriteEpoch += 2
+	cleanup, err := shadows.OpenVectorMaintenance(t.Context(), channel.Destination(), p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.CleanWithdrawal(t.Context(), governance.WithdrawalCleanup{Scope: scope, Epoch: v.WriteEpoch, VectorTarget: channel.Destination(), VectorProfileHash: hash},
+		[]governance.CleanupChunk{{ID: chunk.ID, Version: v.ID}}); err != nil {
+		t.Fatalf("重放未能写入无正文屏障：%v", err)
+	}
+	q.Sequences[scope.KB] = 3
+	if hits, err := reader.Recall(t.Context(), q); err != nil || len(hits) != 0 {
+		t.Fatalf("切片撤下后仍然可召回：%+v %v", hits, err)
+	}
+	v.WriteEpoch++
+	chunk.Disabled = false
+	if err := channel.WritePublication(t.Context(), v, 4, []governance.PublicationChunk{chunk}); err != nil {
+		t.Fatalf("重放未能恢复切片：%v", err)
+	}
+	if hits, err := reader.Recall(t.Context(), q); err != nil || len(hits) != 0 {
+		t.Fatalf("切片在恢复序号前可见：%+v %v", hits, err)
+	}
+	q.Sequences[scope.KB] = 4
+	if hits, err := reader.Recall(t.Context(), q); err != nil || len(hits) != 1 || hits[0].ID != chunk.ID {
+		t.Fatalf("按新发布序号未召回已恢复切片：%+v %v", hits, err)
 	}
 }

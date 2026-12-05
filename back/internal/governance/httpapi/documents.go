@@ -36,7 +36,7 @@ type documentVersionVO struct {
 	Size        int64                          `json:"size_bytes"`               // 原件大小。
 	Status      string                         `json:"processing_status"`        // 解析状态。
 	Publish     string                         `json:"publish_state"`            // PostgreSQL 权威发布状态。
-	Graph       string                         `json:"graph_status"`             // 图谱状态，当前始终 disabled。
+	Graph       string                         `json:"graph_status"`             // 当前版本的图谱抽取状态。
 	Attempt     int                            `json:"attempt"`                  // 当前解析尝试编号。
 	Stage       string                         `json:"current_stage,omitempty"`  // 当前处理阶段。
 	Error       *documentErrorVO               `json:"error"`                    // 可展示的失败说明。
@@ -55,7 +55,7 @@ type documentVO struct {
 	ID           string             `json:"id"`                      // 文档 UUID。
 	KB           string             `json:"kb_id"`                   // 归属库 UUID。
 	Title        string             `json:"title"`                   // 文档标题。
-	Source       string             `json:"source_type"`             // 文件上传或公开 URL 导入。
+	Source       string             `json:"source_type"`             // 来源类型：upload、text 或 url。
 	SourceURL    string             `json:"source_url,omitempty"`    // 原始导入地址，已去除查询参数和片段。
 	Tags         []string           `json:"tags"`                    // 文档标签。
 	Current      *documentVersionVO `json:"current_version"`         // 最近生效的版本，撤下时仍可追溯。
@@ -77,9 +77,18 @@ type withdrawalVO struct {
 
 type documentDetailVO struct {
 	documentVO                     // 文档摘要及最新版本。
-	Builtin         map[string]any `json:"builtin"`          // 内置元数据，当前为空对象。
-	Metadata        map[string]any `json:"metadata"`         // 自定义属性，当前为空对象。
-	MetadataVersion int            `json:"metadata_version"` // 初始元数据版本。
+	Builtin         map[string]any `json:"builtin"`          // 内置字段；来源和创建日期由服务端事实计算。
+	Metadata        map[string]any `json:"metadata"`         // 按知识库 Schema 校验的自定义字段值。
+	MetadataVersion int            `json:"metadata_version"` // 文档元数据乐观并发版本。
+}
+
+// documentPatchRequest 是文档 PATCH 的输入对象；指针字段区分未提交与显式清空。
+type documentPatchRequest struct {
+	Title                   *string         `json:"title"`                     // 可选标题，最多 255 个 Unicode 字符。
+	Tags                    *[]string       `json:"tags"`                      // 可选标签完整列表，空数组表示清空。
+	Builtin                 *map[string]any `json:"builtin"`                   // 可选内置字段完整对象；source/created_date 只读。
+	Metadata                *map[string]any `json:"metadata"`                  // 可选自定义字段完整对象；空对象清除非必填属性。
+	ExpectedMetadataVersion *int            `json:"expected_metadata_version"` // 必填当前元数据版本，冲突返回 409。
 }
 
 type uploadVO struct {
@@ -155,6 +164,7 @@ func (h *handler) registerDocuments(api *gin.RouterGroup) {
 	kb := api.Group("/spaces/:space/knowledge-bases/:kb")
 	httpserver.Read(kb, "/documents", h.documentsList)
 	kb.POST("/documents", h.uploadDocument)
+	kb.POST("/documents/text", h.importDocumentText)
 	if h.documents.Multipart != nil {
 		kb.POST("/upload-sessions", h.startUploadSession)
 		kb.PUT("/upload-sessions/:upload/parts/:part", h.uploadSessionPart)
@@ -164,14 +174,23 @@ func (h *handler) registerDocuments(api *gin.RouterGroup) {
 		kb.POST("/documents/url", h.importDocumentURL)
 	}
 	httpserver.Read(kb, "/documents/:doc", h.documentDetail)
+	if h.graphBrowseEnabled() {
+		httpserver.Read(kb, "/documents/:doc/graph/evidence", h.graphEvidenceList)
+	}
+	kb.PATCH("/documents/:doc", h.patchDocument)
 	httpserver.Read(kb, "/documents/:doc/versions", h.documentVersions)
 	kb.POST("/documents/:doc/versions", h.uploadDocument)
 	kb.POST("/documents/:doc/reparse", h.reparseDocument)
 	kb.POST("/documents/:doc/withdraw", h.withdrawDocument)
 	kb.POST("/documents/:doc/restore", h.restoreDocument)
+	kb.DELETE("/documents/:doc", h.deleteDocument)
 	httpserver.Read(kb, "/versions/:version", h.documentVersion)
 	httpserver.Read(kb, "/versions/:version/attempts", h.documentAttempts)
 	httpserver.Read(kb, "/versions/:version/ir", h.documentIR)
+	if h.documents.PDFRenderer != nil {
+		httpserver.Read(kb, "/versions/:version/preview/pdf", h.pdfPreview)
+		httpserver.Read(kb, "/versions/:version/preview/pdf/pages/:page", h.pdfPreviewPage)
+	}
 	httpserver.Read(kb, "/versions/:version/chunks", h.documentChunks)
 	httpserver.Read(kb, "/versions/:version/original", h.documentOriginal)
 	kb.POST("/versions/:version/retry", h.retryDocument)
@@ -273,7 +292,7 @@ func (h *handler) uploadDocument(c *gin.Context) {
 			}
 			decoder := json.NewDecoder(bytes.NewReader(data))
 			decoder.DisallowUnknownFields()
-			if len(data) > 8<<10 || decoder.Decode(&meta) != nil || decoder.Decode(new(any)) != io.EOF || len(meta.Builtin) > 0 || len(meta.Metadata) > 0 {
+			if len(data) > 8<<10 || decoder.Decode(&meta) != nil || decoder.Decode(new(any)) != io.EOF {
 				h.fail(w, r, governance.ErrValidation)
 				return
 			}
@@ -294,6 +313,18 @@ func (h *handler) uploadDocument(c *gin.Context) {
 		return
 	}
 	in.Title, in.Tags = meta.Title, meta.Tags
+	if docID == "" {
+		in.Builtin, err = decodeMetadataValues(meta.Builtin)
+		if err != nil {
+			h.fail(w, r, governance.ErrValidation)
+			return
+		}
+		in.Metadata, err = decodeMetadataValues(meta.Metadata)
+		if err != nil {
+			h.fail(w, r, governance.ErrValidation)
+			return
+		}
+	}
 	d, err := h.documents.Upload(r.Context(), secret, scope, requestID(r), in)
 	if err != nil {
 		h.fail(w, r, err)
@@ -301,6 +332,18 @@ func (h *handler) uploadDocument(c *gin.Context) {
 	}
 	w.Header().Set("Location", fmt.Sprintf("/api/v1/spaces/%s/knowledge-bases/%s/documents/%s", scope.Space, scope.KB, d.ID))
 	writeJSON(w, 202, uploadVO{Document: h.docDTO(d), Version: versionDTO(d.Latest)})
+}
+
+func decodeMetadataValues(raw map[string]json.RawMessage) (map[string]any, error) {
+	values := make(map[string]any, len(raw))
+	for key, encoded := range raw {
+		var value any
+		if err := json.Unmarshal(encoded, &value); err != nil {
+			return nil, err
+		}
+		values[key] = value
+	}
+	return values, nil
 }
 
 // reparseDocument 接收同库文档 UUID、可选幂等键及确认字段，返回新排队版本。
@@ -336,7 +379,7 @@ func (h *handler) withdrawDocument(c *gin.Context) {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, documentDetailVO{documentVO: h.docDTO(d), Builtin: map[string]any{}, Metadata: map[string]any{}, MetadataVersion: 1})
+	writeJSON(w, 200, h.documentDetailDTO(d))
 }
 
 // restoreDocument 接收同库文档 UUID，无请求体；返回 202 和仍处于撤下状态的文档详情。
@@ -347,7 +390,7 @@ func (h *handler) restoreDocument(c *gin.Context) {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 202, documentDetailVO{documentVO: h.docDTO(d), Builtin: map[string]any{}, Metadata: map[string]any{}, MetadataVersion: 1})
+	writeJSON(w, 202, h.documentDetailDTO(d))
 }
 
 func (h *handler) uploadReadError(w http.ResponseWriter, r *http.Request, err error) {
@@ -364,12 +407,26 @@ func (h *handler) documentsList(c *gin.Context) {
 	w, r := c.Writer, c.Request
 	q := r.URL.Query()
 	limit, err := strconv.Atoi(c.DefaultQuery("page_size", "20"))
-	if err != nil || q.Get("metadata") != "" || q.Get("updated_from") != "" || q.Get("updated_to") != "" {
+	if err != nil || q.Get("updated_from") != "" || q.Get("updated_to") != "" {
+		h.fail(w, r, governance.ErrValidation)
+		return
+	}
+	var metadataFilters []searchMetadataFilterRequest
+	if raw := q.Get("metadata"); raw != "" {
+		decoder := json.NewDecoder(strings.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&metadataFilters) != nil || decoder.Decode(new(any)) != io.EOF {
+			h.fail(w, r, governance.ErrValidation)
+			return
+		}
+	}
+	metadata, err := searchMetadataFiltersDTO(metadataFilters)
+	if err != nil {
 		h.fail(w, r, governance.ErrValidation)
 		return
 	}
 	f := governance.DocumentFilter{Query: strings.TrimSpace(q.Get("q")), Sort: q.Get("sort"), Cursor: q.Get("cursor"), Limit: limit,
-		Processing: q["processing_status"], Publish: q["publish_state"], Graph: q["graph_status"], Source: q["source_type"], Format: q["format"], Tags: q["tags"], Withdrawn: q.Get("withdrawn") == "true"}
+		Processing: q["processing_status"], Publish: q["publish_state"], Graph: q["graph_status"], Source: q["source_type"], Format: q["format"], Tags: q["tags"], Metadata: metadata, Withdrawn: q.Get("withdrawn") == "true"}
 	items, err := h.documents.List(r.Context(), cookieSecret(r), docScope(c), f)
 	if err != nil {
 		h.fail(w, r, err)
@@ -394,7 +451,39 @@ func (h *handler) documentDetail(c *gin.Context) {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, 200, documentDetailVO{documentVO: h.docDTO(d), Builtin: map[string]any{}, Metadata: map[string]any{}, MetadataVersion: 1})
+	writeJSON(w, 200, h.documentDetailDTO(d))
+}
+
+// deleteDocument 接收当前知识库内的文档 UUID，执行逻辑删除并返回 202 的删除前摘要。
+// 入参：路径中的 space、kb、doc UUID；无需请求体。出参：DocumentSummary；失败映射为 not_found、forbidden 或 version_state_conflict。
+func (h *handler) deleteDocument(c *gin.Context) {
+	w, r := c.Writer, c.Request
+	document, err := h.documents.Delete(r.Context(), cookieSecret(r), docScope(c), c.Param("doc"), requestID(r))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, h.docDTO(document))
+}
+
+// patchDocument 接收目标文档及 expected_metadata_version，校验当前写权限并返回权威更新结果。
+func (h *handler) patchDocument(c *gin.Context) {
+	w, r := c.Writer, c.Request
+	var in documentPatchRequest
+	if !h.decode(w, r, &in) {
+		return
+	}
+	if in.ExpectedMetadataVersion == nil {
+		h.fail(w, r, governance.ErrValidation)
+		return
+	}
+	updated, err := h.documents.UpdateMetadata(r.Context(), cookieSecret(r), docScope(c), c.Param("doc"), requestID(r),
+		governance.DocumentMetadataMutation{Title: in.Title, Tags: in.Tags, Builtin: in.Builtin, Metadata: in.Metadata, ExpectedVersion: *in.ExpectedMetadataVersion})
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, h.documentDetailDTO(updated))
 }
 
 // documentVersions 返回当前库内指定文档的版本列表。
@@ -540,10 +629,15 @@ func (h *handler) retryDocument(c *gin.Context) {
 }
 
 func (h *handler) docDTO(d governance.Document) documentVO {
-	out := documentVO{ID: d.ID, KB: d.Scope.KB, Title: d.Title, Source: "upload", SourceURL: d.SourceURL, Tags: d.Tags, Latest: versionDTO(d.Latest), MetadataSync: "synced", Creator: userDTORef(d.Creator), CreatedAt: d.CreatedAt.UTC(), UpdatedAt: d.UpdatedAt.UTC()}
-	if d.SourceURL != "" {
-		out.Source = "url"
+	sourceType := d.SourceType
+	if sourceType == "" {
+		sourceType = "upload"
 	}
+	metadataSync := d.MetadataSync
+	if metadataSync == "" {
+		metadataSync = "synced"
+	}
+	out := documentVO{ID: d.ID, KB: d.Scope.KB, Title: d.Title, Source: sourceType, SourceURL: d.SourceURL, Tags: d.Tags, Latest: versionDTO(d.Latest), MetadataSync: metadataSync, Creator: userDTORef(d.Creator), CreatedAt: d.CreatedAt.UTC(), UpdatedAt: d.UpdatedAt.UTC()}
 	// 1. 生效版本与最新版本独立；撤下后保留版本历史但不提供在线检索。
 	if d.Current != nil {
 		current := versionDTO(*d.Current)
@@ -557,8 +651,28 @@ func (h *handler) docDTO(d governance.Document) documentVO {
 	return out
 }
 
+// documentDetailDTO 将权威元数据值与公开文档摘要转换为详情响应。
+func (h *handler) documentDetailDTO(d governance.Document) documentDetailVO {
+	version := d.MetadataVersion
+	if version < 1 {
+		version = 1
+	}
+	builtin := d.BuiltinMetadata
+	if builtin == nil {
+		builtin = map[string]any{}
+	}
+	metadata := d.Metadata
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	return documentDetailVO{documentVO: h.docDTO(d), Builtin: builtin, Metadata: metadata, MetadataVersion: version}
+}
+
 func versionDTO(v governance.DocumentVersion) documentVersionVO {
 	out := documentVersionVO{ID: v.ID, DocumentID: v.DocumentID, Number: v.Number, Filename: v.Filename, Format: v.Format(), SHA256: v.SHA256, Size: v.Size, Status: v.Status, Publish: "pending", Graph: "disabled", Attempt: v.Attempt, Chunks: v.ChunkCount, Creator: userDTORef(v.Creator), CreatedAt: v.CreatedAt.UTC()}
+	if v.GraphStatus != "" {
+		out.Graph = v.GraphStatus
+	}
 	if v.PublishedSeq > 0 {
 		out.Publish = "published"
 		if v.Withdrawn {

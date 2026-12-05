@@ -77,6 +77,110 @@ func (BlockKind) EnumDescriptor() ([]byte, []int) {
 	return file_parser_v1_parser_proto_rawDescGZIP(), []int{0}
 }
 
+type PDFPreviewRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Content       []byte                 `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"` // PDF 原件字节，沿用解析协议的原件大小上限。
+	Page          uint32                 `protobuf:"varint,2,opt,name=page,proto3" json:"page,omitempty"`      // 0 只读总页数，指定页的序号从 1 起。
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PDFPreviewRequest) Reset() {
+	*x = PDFPreviewRequest{}
+	mi := &file_parser_v1_parser_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PDFPreviewRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PDFPreviewRequest) ProtoMessage() {}
+
+func (x *PDFPreviewRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_parser_v1_parser_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PDFPreviewRequest.ProtoReflect.Descriptor instead.
+func (*PDFPreviewRequest) Descriptor() ([]byte, []int) {
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *PDFPreviewRequest) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *PDFPreviewRequest) GetPage() uint32 {
+	if x != nil {
+		return x.Page
+	}
+	return 0
+}
+
+type PDFPreviewResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PageCount     uint32                 `protobuf:"varint,1,opt,name=page_count,json=pageCount,proto3" json:"page_count,omitempty"` // 原件的总页数，包含空白页。
+	Png           []byte                 `protobuf:"bytes,2,opt,name=png,proto3" json:"png,omitempty"`                               // 指定页的 PNG 字节；仅查询页数或超出总页数时为空。
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PDFPreviewResponse) Reset() {
+	*x = PDFPreviewResponse{}
+	mi := &file_parser_v1_parser_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PDFPreviewResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PDFPreviewResponse) ProtoMessage() {}
+
+func (x *PDFPreviewResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_parser_v1_parser_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PDFPreviewResponse.ProtoReflect.Descriptor instead.
+func (*PDFPreviewResponse) Descriptor() ([]byte, []int) {
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *PDFPreviewResponse) GetPageCount() uint32 {
+	if x != nil {
+		return x.PageCount
+	}
+	return 0
+}
+
+func (x *PDFPreviewResponse) GetPng() []byte {
+	if x != nil {
+		return x.Png
+	}
+	return nil
+}
+
 type StatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -85,7 +189,7 @@ type StatusRequest struct {
 
 func (x *StatusRequest) Reset() {
 	*x = StatusRequest{}
-	mi := &file_parser_v1_parser_proto_msgTypes[0]
+	mi := &file_parser_v1_parser_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -97,7 +201,7 @@ func (x *StatusRequest) String() string {
 func (*StatusRequest) ProtoMessage() {}
 
 func (x *StatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[0]
+	mi := &file_parser_v1_parser_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -110,7 +214,7 @@ func (x *StatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusRequest.ProtoReflect.Descriptor instead.
 func (*StatusRequest) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{0}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{2}
 }
 
 type StatusResponse struct {
@@ -128,7 +232,7 @@ type StatusResponse struct {
 
 func (x *StatusResponse) Reset() {
 	*x = StatusResponse{}
-	mi := &file_parser_v1_parser_proto_msgTypes[1]
+	mi := &file_parser_v1_parser_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -140,7 +244,7 @@ func (x *StatusResponse) String() string {
 func (*StatusResponse) ProtoMessage() {}
 
 func (x *StatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[1]
+	mi := &file_parser_v1_parser_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -153,7 +257,7 @@ func (x *StatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusResponse.ProtoReflect.Descriptor instead.
 func (*StatusResponse) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{1}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *StatusResponse) GetReady() bool {
@@ -221,7 +325,7 @@ type EngineStatus struct {
 
 func (x *EngineStatus) Reset() {
 	*x = EngineStatus{}
-	mi := &file_parser_v1_parser_proto_msgTypes[2]
+	mi := &file_parser_v1_parser_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -233,7 +337,7 @@ func (x *EngineStatus) String() string {
 func (*EngineStatus) ProtoMessage() {}
 
 func (x *EngineStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[2]
+	mi := &file_parser_v1_parser_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -246,7 +350,7 @@ func (x *EngineStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EngineStatus.ProtoReflect.Descriptor instead.
 func (*EngineStatus) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{2}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *EngineStatus) GetEngineId() string {
@@ -315,7 +419,7 @@ type ParseRequest struct {
 
 func (x *ParseRequest) Reset() {
 	*x = ParseRequest{}
-	mi := &file_parser_v1_parser_proto_msgTypes[3]
+	mi := &file_parser_v1_parser_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -327,7 +431,7 @@ func (x *ParseRequest) String() string {
 func (*ParseRequest) ProtoMessage() {}
 
 func (x *ParseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[3]
+	mi := &file_parser_v1_parser_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -340,7 +444,7 @@ func (x *ParseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParseRequest.ProtoReflect.Descriptor instead.
 func (*ParseRequest) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{3}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ParseRequest) GetFilename() string {
@@ -375,7 +479,7 @@ type Source struct {
 
 func (x *Source) Reset() {
 	*x = Source{}
-	mi := &file_parser_v1_parser_proto_msgTypes[4]
+	mi := &file_parser_v1_parser_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -387,7 +491,7 @@ func (x *Source) String() string {
 func (*Source) ProtoMessage() {}
 
 func (x *Source) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[4]
+	mi := &file_parser_v1_parser_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -400,7 +504,7 @@ func (x *Source) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Source.ProtoReflect.Descriptor instead.
 func (*Source) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{4}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Source) GetPage() uint32 {
@@ -474,7 +578,7 @@ type Block struct {
 
 func (x *Block) Reset() {
 	*x = Block{}
-	mi := &file_parser_v1_parser_proto_msgTypes[5]
+	mi := &file_parser_v1_parser_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -486,7 +590,7 @@ func (x *Block) String() string {
 func (*Block) ProtoMessage() {}
 
 func (x *Block) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[5]
+	mi := &file_parser_v1_parser_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -499,7 +603,7 @@ func (x *Block) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Block.ProtoReflect.Descriptor instead.
 func (*Block) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{5}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Block) GetText() string {
@@ -560,7 +664,7 @@ type ParseResponse struct {
 
 func (x *ParseResponse) Reset() {
 	*x = ParseResponse{}
-	mi := &file_parser_v1_parser_proto_msgTypes[6]
+	mi := &file_parser_v1_parser_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -572,7 +676,7 @@ func (x *ParseResponse) String() string {
 func (*ParseResponse) ProtoMessage() {}
 
 func (x *ParseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_parser_v1_parser_proto_msgTypes[6]
+	mi := &file_parser_v1_parser_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -585,7 +689,7 @@ func (x *ParseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParseResponse.ProtoReflect.Descriptor instead.
 func (*ParseResponse) Descriptor() ([]byte, []int) {
-	return file_parser_v1_parser_proto_rawDescGZIP(), []int{6}
+	return file_parser_v1_parser_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ParseResponse) GetBlocks() []*Block {
@@ -599,7 +703,14 @@ var File_parser_v1_parser_proto protoreflect.FileDescriptor
 
 const file_parser_v1_parser_proto_rawDesc = "" +
 	"\n" +
-	"\x16parser/v1/parser.proto\x12\x13knowledge.parser.v1\"\x0f\n" +
+	"\x16parser/v1/parser.proto\x12\x13knowledge.parser.v1\"A\n" +
+	"\x11PDFPreviewRequest\x12\x18\n" +
+	"\acontent\x18\x01 \x01(\fR\acontent\x12\x12\n" +
+	"\x04page\x18\x02 \x01(\rR\x04page\"E\n" +
+	"\x12PDFPreviewResponse\x12\x1d\n" +
+	"\n" +
+	"page_count\x18\x01 \x01(\rR\tpageCount\x12\x10\n" +
+	"\x03png\x18\x02 \x01(\fR\x03png\"\x0f\n" +
 	"\rStatusRequest\"\x9f\x02\n" +
 	"\x0eStatusResponse\x12\x14\n" +
 	"\x05ready\x18\x01 \x01(\bR\x05ready\x12;\n" +
@@ -649,10 +760,12 @@ const file_parser_v1_parser_proto_rawDesc = "" +
 	"\x12BLOCK_KIND_HEADING\x10\x01\x12\x18\n" +
 	"\x14BLOCK_KIND_PARAGRAPH\x10\x02\x12\x18\n" +
 	"\x14BLOCK_KIND_TABLE_ROW\x10\x03\x12\x13\n" +
-	"\x0fBLOCK_KIND_CODE\x10\x042\xab\x01\n" +
+	"\x0fBLOCK_KIND_CODE\x10\x042\x8a\x02\n" +
 	"\x06Parser\x12N\n" +
 	"\x05Parse\x12!.knowledge.parser.v1.ParseRequest\x1a\".knowledge.parser.v1.ParseResponse\x12Q\n" +
-	"\x06Status\x12\".knowledge.parser.v1.StatusRequest\x1a#.knowledge.parser.v1.StatusResponseB#Z!myai-knowledge/parser/v1;parserv1b\x06proto3"
+	"\x06Status\x12\".knowledge.parser.v1.StatusRequest\x1a#.knowledge.parser.v1.StatusResponse\x12]\n" +
+	"\n" +
+	"PreviewPDF\x12&.knowledge.parser.v1.PDFPreviewRequest\x1a'.knowledge.parser.v1.PDFPreviewResponseB#Z!myai-knowledge/parser/v1;parserv1b\x06proto3"
 
 var (
 	file_parser_v1_parser_proto_rawDescOnce sync.Once
@@ -667,28 +780,32 @@ func file_parser_v1_parser_proto_rawDescGZIP() []byte {
 }
 
 var file_parser_v1_parser_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_parser_v1_parser_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_parser_v1_parser_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_parser_v1_parser_proto_goTypes = []any{
-	(BlockKind)(0),         // 0: knowledge.parser.v1.BlockKind
-	(*StatusRequest)(nil),  // 1: knowledge.parser.v1.StatusRequest
-	(*StatusResponse)(nil), // 2: knowledge.parser.v1.StatusResponse
-	(*EngineStatus)(nil),   // 3: knowledge.parser.v1.EngineStatus
-	(*ParseRequest)(nil),   // 4: knowledge.parser.v1.ParseRequest
-	(*Source)(nil),         // 5: knowledge.parser.v1.Source
-	(*Block)(nil),          // 6: knowledge.parser.v1.Block
-	(*ParseResponse)(nil),  // 7: knowledge.parser.v1.ParseResponse
+	(BlockKind)(0),             // 0: knowledge.parser.v1.BlockKind
+	(*PDFPreviewRequest)(nil),  // 1: knowledge.parser.v1.PDFPreviewRequest
+	(*PDFPreviewResponse)(nil), // 2: knowledge.parser.v1.PDFPreviewResponse
+	(*StatusRequest)(nil),      // 3: knowledge.parser.v1.StatusRequest
+	(*StatusResponse)(nil),     // 4: knowledge.parser.v1.StatusResponse
+	(*EngineStatus)(nil),       // 5: knowledge.parser.v1.EngineStatus
+	(*ParseRequest)(nil),       // 6: knowledge.parser.v1.ParseRequest
+	(*Source)(nil),             // 7: knowledge.parser.v1.Source
+	(*Block)(nil),              // 8: knowledge.parser.v1.Block
+	(*ParseResponse)(nil),      // 9: knowledge.parser.v1.ParseResponse
 }
 var file_parser_v1_parser_proto_depIdxs = []int32{
-	3, // 0: knowledge.parser.v1.StatusResponse.engines:type_name -> knowledge.parser.v1.EngineStatus
-	5, // 1: knowledge.parser.v1.Block.source:type_name -> knowledge.parser.v1.Source
+	5, // 0: knowledge.parser.v1.StatusResponse.engines:type_name -> knowledge.parser.v1.EngineStatus
+	7, // 1: knowledge.parser.v1.Block.source:type_name -> knowledge.parser.v1.Source
 	0, // 2: knowledge.parser.v1.Block.kind:type_name -> knowledge.parser.v1.BlockKind
-	6, // 3: knowledge.parser.v1.ParseResponse.blocks:type_name -> knowledge.parser.v1.Block
-	4, // 4: knowledge.parser.v1.Parser.Parse:input_type -> knowledge.parser.v1.ParseRequest
-	1, // 5: knowledge.parser.v1.Parser.Status:input_type -> knowledge.parser.v1.StatusRequest
-	7, // 6: knowledge.parser.v1.Parser.Parse:output_type -> knowledge.parser.v1.ParseResponse
-	2, // 7: knowledge.parser.v1.Parser.Status:output_type -> knowledge.parser.v1.StatusResponse
-	6, // [6:8] is the sub-list for method output_type
-	4, // [4:6] is the sub-list for method input_type
+	8, // 3: knowledge.parser.v1.ParseResponse.blocks:type_name -> knowledge.parser.v1.Block
+	6, // 4: knowledge.parser.v1.Parser.Parse:input_type -> knowledge.parser.v1.ParseRequest
+	3, // 5: knowledge.parser.v1.Parser.Status:input_type -> knowledge.parser.v1.StatusRequest
+	1, // 6: knowledge.parser.v1.Parser.PreviewPDF:input_type -> knowledge.parser.v1.PDFPreviewRequest
+	9, // 7: knowledge.parser.v1.Parser.Parse:output_type -> knowledge.parser.v1.ParseResponse
+	4, // 8: knowledge.parser.v1.Parser.Status:output_type -> knowledge.parser.v1.StatusResponse
+	2, // 9: knowledge.parser.v1.Parser.PreviewPDF:output_type -> knowledge.parser.v1.PDFPreviewResponse
+	7, // [7:10] is the sub-list for method output_type
+	4, // [4:7] is the sub-list for method input_type
 	4, // [4:4] is the sub-list for extension type_name
 	4, // [4:4] is the sub-list for extension extendee
 	0, // [0:4] is the sub-list for field type_name
@@ -705,7 +822,7 @@ func file_parser_v1_parser_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_parser_v1_parser_proto_rawDesc), len(file_parser_v1_parser_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

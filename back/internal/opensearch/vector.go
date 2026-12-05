@@ -3,18 +3,16 @@ package opensearch
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"myai-knowledge/internal/embeddingprofile"
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/modelprovider"
 	"myai-knowledge/internal/registry"
@@ -22,47 +20,18 @@ import (
 
 const VectorOpenSearch = "opensearch_vector"
 
-var vectorIndexName = regexp.MustCompile(`^vec_chunks_[a-f0-9]{64}(?:_g[1-9][0-9]{0,9})?$`)
-
-// VectorProfile 描述一个不可混用的完整向量空间，不含 API Key 等凭证。
-type VectorProfile struct {
-	Provider      string `json:"provider"`      // 实际提供 Embedding 的协议适配器标识。
-	Endpoint      string `json:"endpoint"`      // 平台端点身份和版本；迁移到另一端点会改变空间。
-	Model         string `json:"model"`         // 模型 ID。
-	ModelVersion  string `json:"model_version"` // 明确的模型版本或部署代次。
-	Preprocessing string `json:"preprocessing"` // 输入预处理版本。
-	Dimensions    int    `json:"dimensions"`    // 向量长度。
-	Distance      string `json:"distance"`      // OpenSearch Lucene 支持的距离定义。
-	Normalization string `json:"normalization"` // none 或 unit_l2。
-}
-
-// Hash 校验 Profile 后计算稳定身份，同维不同配置不共用索引。
-func (p VectorProfile) Hash() (string, error) {
-	for _, field := range []string{p.Provider, p.Endpoint, p.Model, p.ModelVersion, p.Preprocessing} {
-		if field == "" || field != strings.TrimSpace(field) || len(field) > 256 || !utf8.ValidString(field) || strings.ContainsAny(field, "\x00\r\n\t") {
-			return "", errors.New("向量空间配置缺少有效身份")
-		}
-	}
-	if p.Dimensions < 1 || p.Dimensions > 4096 || (p.Distance != "cosinesimil" && p.Distance != "l2") || (p.Normalization != "none" && p.Normalization != "unit_l2") {
-		return "", errors.New("向量长度、距离度量或归一化配置无效")
-	}
-	body, err := json.Marshal(p)
-	if err != nil {
-		return "", errors.New("无法编码向量空间配置")
-	}
-	digest := sha256.Sum256(body)
-	return hex.EncodeToString(digest[:]), nil
-}
+var vectorIndexName = regexp.MustCompile(`^vec_chunks_[a-f0-9]{64}(?:_g[1-9][0-9]{0,9}|_r[a-f0-9]{32})?$`)
 
 type VectorConfig struct {
 	Index    Config                          // 运维预建的具体向量索引连线；与 BM25 分开。
-	Profile  VectorProfile                   // 显式选择的完整向量空间配置。
+	Profile  embeddingprofile.Profile        // 显式选择的完整向量空间配置。
 	Embedder modelprovider.EmbeddingProvider // 由统一出站 Gate 装配的 Embedding Provider。
 }
 
 // VectorChannel 仅接收预计算完成且具有相同向量空间身份的查询，不读取正文或调用模型。
 type VectorChannel interface {
 	governance.VectorPublicationIndex
+	governance.VectorMetadataProjectionIndex
 	// Check 验证已绑定向量索引仍存在且 UUID 未变。
 	Check(context.Context) error
 	// Destination 返回物理索引名与 UUID，可与发布绑定比较。
@@ -74,12 +43,13 @@ type VectorChannel interface {
 }
 
 type VectorQuery struct {
-	Space       string           // 已获权的空间。
-	Sequences   map[string]int64 // 各库的正发布序号。
-	Withdrawn   []string         // 应当排除的文档版本 UUID。
-	ProfileHash string           // 计算查询向量时绑定的完整 Profile 哈希。
-	Vector      []float32        // 该 Profile 对应的查询向量，不写日志。
-	Limit       int              // 候选上限。
+	Space       string                   // 已获权的空间。
+	Sequences   map[string]int64         // 各库的正发布序号。
+	Withdrawn   []string                 // 应当排除的文档版本 UUID。
+	ProfileHash string                   // 计算查询向量时绑定的完整 Profile 哈希。
+	Vector      []float32                // 该 Profile 对应的查询向量，不写日志。
+	Limit       int                      // 候选上限。
+	Filters     governance.SearchFilters // 已按知识库 Schema 校验的检索过滤。
 }
 
 // NewVectorRegistry 注册正式向量适配器，不默认开启任何查询或发布。
@@ -102,7 +72,7 @@ func RecallSpec(capability, budget, indexRule string, extra []registry.Field) re
 type vectorIndex struct {
 	index    *indexClient
 	uuid     string
-	profile  VectorProfile
+	profile  embeddingprofile.Profile
 	hash     string
 	monitor  *registry.Monitor               // 已注册通道内共享的运行边界。
 	embedder modelprovider.EmbeddingProvider // 经授权的向量生成端口。
@@ -141,6 +111,18 @@ type vectorMapping struct {
 			Revision struct {
 				Type string `json:"type"`
 			} `json:"chunk_revision"` // 正文修订号。
+			Tags struct {
+				Type string `json:"type"`
+			} `json:"tags"` // 文档标签过滤字段。
+			MetadataVersion struct {
+				Type string `json:"type"`
+			} `json:"metadata_version"` // 权威元数据版本。
+			MetadataSchemaVersion struct {
+				Type string `json:"type"`
+			} `json:"metadata_schema_version"` // 知识库 Schema 版本。
+			MetadataAttributes struct {
+				Type string `json:"type"`
+			} `json:"metadata_attributes"` // 固定 nested 过滤字段。
 		} `json:"properties"` // 向量索引字段。
 	} `json:"mappings"` // 具体物理索引 mapping。
 }
@@ -151,7 +133,7 @@ func bindVector(ctx context.Context, cfg VectorConfig, monitor *registry.Monitor
 		return nil, err
 	}
 	base := "vec_chunks_" + hash
-	if cfg.Index.Index != base && !strings.HasPrefix(cfg.Index.Index, base+"_g") {
+	if cfg.Index.Index != base && !strings.HasPrefix(cfg.Index.Index, base+"_") {
 		return nil, errors.New("向量索引名与空间配置不一致")
 	}
 	index, err := newIndexClient(cfg.Index, vectorIndexName)
@@ -175,7 +157,8 @@ func bindVector(ctx context.Context, cfg VectorConfig, monitor *registry.Monitor
 		return nil, errors.New("向量索引映射不符合绑定空间")
 	}
 	if p.SpaceID.Type != "keyword" || p.KBID.Type != "keyword" || p.VersionID.Type != "keyword" ||
-		p.VisibleFrom.Type != "long" || p.VisibleTo.Type != "long" || p.Revision.Type != "integer" {
+		p.VisibleFrom.Type != "long" || p.VisibleTo.Type != "long" || p.Revision.Type != "integer" ||
+		p.Tags.Type != "keyword" || p.MetadataVersion.Type != "integer" || p.MetadataSchemaVersion.Type != "integer" || p.MetadataAttributes.Type != "nested" {
 		return nil, errors.New("向量索引过滤字段或嵌入适配器未就绪")
 	}
 	v := &vectorIndex{index: index, uuid: id, profile: cfg.Profile, hash: hash, monitor: monitor, embedder: cfg.Embedder}
@@ -202,13 +185,17 @@ func (v *vectorIndex) verify(ctx context.Context) error {
 }
 
 type vectorProjection struct {
-	SpaceID     string    `json:"space_id"`                 // 所属空间 UUID。
-	KBID        string    `json:"kb_id"`                    // 所属知识库 UUID。
-	VersionID   string    `json:"version_id"`               // 所属文档版本 UUID。
-	Vector      []float32 `json:"vector,omitempty"`         // 完整 Profile 生成的向量；撤下屏障不含向量。
-	Revision    int       `json:"chunk_revision,omitempty"` // 权威切片修订号。
-	VisibleFrom int64     `json:"visible_from,omitempty"`   // 可见发布序号起点。
-	VisibleTo   int64     `json:"visible_to,omitempty"`     // 可见发布序号终点；0 表示无上界。
+	SpaceID               string              `json:"space_id"`                          // 所属空间 UUID。
+	KBID                  string              `json:"kb_id"`                             // 所属知识库 UUID。
+	VersionID             string              `json:"version_id"`                        // 所属文档版本 UUID。
+	Vector                []float32           `json:"vector,omitempty"`                  // 完整 Profile 生成的向量；撤下屏障不含向量。
+	Revision              int                 `json:"chunk_revision,omitempty"`          // 权威切片修订号。
+	VisibleFrom           int64               `json:"visible_from,omitempty"`            // 可见发布序号起点。
+	VisibleTo             int64               `json:"visible_to,omitempty"`              // 可见发布序号终点；0 表示无上界。
+	Tags                  []string            `json:"tags,omitempty"`                    // 文档标签精确过滤字段。
+	MetadataAttributes    []MetadataAttribute `json:"metadata_attributes,omitempty"`     // 固定 nested 类型化元数据筛选。
+	MetadataVersion       int                 `json:"metadata_version,omitempty"`        // 与筛选值一致的权威文档元数据版本。
+	MetadataSchemaVersion int                 `json:"metadata_schema_version,omitempty"` // 与类型化字段一致的知识库 Schema 版本。
 }
 
 // WritePublication 按完整 Profile 嵌入一批正式 Chunk，并刷新向量投影后才返回成功。
@@ -242,6 +229,28 @@ func (v *vectorIndex) WriteChunkProjection(ctx context.Context, job governance.C
 	return v.writeRows(ctx, []Projection{row})
 }
 
+// WriteDocumentMetadataProjection 只更新向量条目的标签和类型化过滤字段，不重新嵌入或替换向量。
+func (v *vectorIndex) WriteDocumentMetadataProjection(ctx context.Context, job governance.DocumentMetadataProjection) error {
+	if job.VectorTarget != v.Destination() || job.VectorProfileHash != v.hash || job.Epoch < 1 || job.MetadataVersion < 1 || job.MetadataSchemaVersion < 1 || len(job.Chunks) < 1 || len(job.Chunks) > MaxBatch {
+		return errors.New("向量文档元数据投影目标或 Profile 无效")
+	}
+	if err := v.verify(ctx); err != nil {
+		return err
+	}
+	rows := make([]Projection, 0, len(job.Chunks))
+	for _, chunk := range job.Chunks {
+		if chunk.MetadataVersion != job.MetadataVersion || chunk.MetadataSchemaVersion != job.MetadataSchemaVersion {
+			return errors.New("向量文档元数据投影批次版本不一致")
+		}
+		rows = append(rows, Projection{ID: chunk.ID, Tags: chunk.Tags, MetadataAttributes: convertMetadataAttributes(chunk.MetadataAttributes),
+			MetadataVersion: chunk.MetadataVersion, MetadataSchemaVersion: chunk.MetadataSchemaVersion})
+	}
+	if err := writeMetadataUpdates(ctx, v.index, rows); err != nil {
+		return err
+	}
+	return v.verify(ctx)
+}
+
 // CleanWithdrawal 以更高写版本清除撤下切片的向量和可见区间。
 func (v *vectorIndex) CleanWithdrawal(ctx context.Context, cleanup governance.WithdrawalCleanup, chunks []governance.CleanupChunk) error {
 	if cleanup.VectorTarget != "" && cleanup.VectorTarget != v.Destination() || cleanup.VectorProfileHash != "" && cleanup.VectorProfileHash != v.hash || cleanup.Epoch < 1 || len(chunks) < 1 || len(chunks) > MaxBatch {
@@ -261,9 +270,6 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 	if err := v.verify(ctx); err != nil {
 		return err
 	}
-	if v.embedder == nil {
-		return errors.New("向量发布所需的 Embedding Provider 未装配")
-	}
 	texts := make([]string, 0, len(rows))
 	positions := make([]int, 0, len(rows))
 	for i, row := range rows {
@@ -279,6 +285,10 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 			texts = append(texts, row.Text)
 		}
 	}
+	// 1. 纯屏障只包含切片标识，不依赖 Embedding 服务或当前外发许可。
+	if len(texts) > 0 && v.embedder == nil {
+		return errors.New("向量发布所需的 Embedding Provider 未装配")
+	}
 	vectors := make([][]float32, len(rows))
 	for start := 0; start < len(texts); start += 32 {
 		end := min(start+32, len(texts))
@@ -290,7 +300,7 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 			return errors.New("生成文档向量失败或返回数量不符")
 		}
 		for offset, vector := range batch {
-			vector, err = v.normalize(vector)
+			vector, err = v.profile.PrepareVector(vector)
 			if err != nil {
 				return err
 			}
@@ -307,7 +317,11 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 		if err := encoder.Encode(map[string]any{"index": meta}); err != nil {
 			return errors.New("无法编码向量投影操作")
 		}
-		doc := vectorProjection{SpaceID: row.SpaceID, KBID: row.KBID, VersionID: row.VersionID, Revision: row.Revision, VisibleFrom: row.VisibleFrom, VisibleTo: row.VisibleTo}
+		if !validIndexMetadata(row.Tags, row.MetadataAttributes, row.MetadataVersion, row.MetadataSchemaVersion) {
+			return errors.New("向量文档元数据筛选字段无效")
+		}
+		doc := vectorProjection{SpaceID: row.SpaceID, KBID: row.KBID, VersionID: row.VersionID, Revision: row.Revision, VisibleFrom: row.VisibleFrom, VisibleTo: row.VisibleTo,
+			Tags: row.Tags, MetadataAttributes: row.MetadataAttributes, MetadataVersion: row.MetadataVersion, MetadataSchemaVersion: row.MetadataSchemaVersion}
 		if !row.tombstone {
 			doc.Vector = vectors[i]
 		}
@@ -331,33 +345,10 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 	return v.verify(ctx)
 }
 
-func (v *vectorIndex) normalize(vector []float32) ([]float32, error) {
-	if len(vector) != v.profile.Dimensions {
-		return nil, errors.New("嵌入模型返回的向量维数不符")
-	}
-	norm := 0.0
-	for _, value := range vector {
-		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
-			return nil, errors.New("嵌入模型返回非有限向量值")
-		}
-		norm += float64(value) * float64(value)
-	}
-	if norm == 0 {
-		return nil, errors.New("嵌入模型返回零向量")
-	}
-	if v.profile.Normalization == "unit_l2" {
-		length := float32(math.Sqrt(norm))
-		for i := range vector {
-			vector[i] /= length
-		}
-	}
-	return vector, nil
-}
-
 // CreateVectorIndex 创建带完整 Profile 元数据及原生过滤字段的向量物理索引。
-func CreateVectorIndex(ctx context.Context, cfg Config, profile VectorProfile, index string) error {
+func CreateVectorIndex(ctx context.Context, cfg Config, profile embeddingprofile.Profile, index string) error {
 	hash, err := profile.Hash()
-	if err != nil || !vectorIndexName.MatchString(index) || !(index == "vec_chunks_"+hash || strings.HasPrefix(index, "vec_chunks_"+hash+"_g")) {
+	if err != nil || !vectorIndexName.MatchString(index) || !(index == "vec_chunks_"+hash || strings.HasPrefix(index, "vec_chunks_"+hash+"_")) {
 		return errors.New("向量索引名称或 Profile 无效")
 	}
 	cfg.Index = index
@@ -369,6 +360,9 @@ func CreateVectorIndex(ctx context.Context, cfg Config, profile VectorProfile, i
 		"mappings": map[string]any{"dynamic": "strict", "_meta": map[string]any{"profile_hash": hash}, "properties": map[string]any{
 			"space_id": map[string]any{"type": "keyword"}, "kb_id": map[string]any{"type": "keyword"}, "version_id": map[string]any{"type": "keyword"},
 			"chunk_revision": map[string]any{"type": "integer"}, "visible_from": map[string]any{"type": "long"}, "visible_to": map[string]any{"type": "long"},
+			"tags": map[string]any{"type": "keyword"}, "metadata_version": map[string]any{"type": "integer"}, "metadata_schema_version": map[string]any{"type": "integer"},
+			"metadata_attributes": map[string]any{"type": "nested", "properties": map[string]any{"key": map[string]any{"type": "keyword"}, "type": map[string]any{"type": "keyword"},
+				"value_keyword": map[string]any{"type": "keyword"}, "value_number": map[string]any{"type": "double"}, "value_date": map[string]any{"type": "date", "format": "strict_date"}, "value_boolean": map[string]any{"type": "boolean"}}},
 			"vector": map[string]any{"type": "knn_vector", "dimension": profile.Dimensions, "method": map[string]any{"name": "hnsw", "engine": "lucene", "space_type": profile.Distance}},
 		}}}
 	encoded, err := json.Marshal(body)
@@ -402,21 +396,13 @@ func (v *vectorIndex) Check(ctx context.Context) error {
 
 func (v *vectorIndex) recall(ctx context.Context, q VectorQuery) ([]governance.SearchCandidate, error) {
 	// 1. 先校验向量空间和数值预算；等长向量也不能跨 Profile 查询。
-	if q.ProfileHash != v.hash || len(q.Vector) != v.profile.Dimensions || q.Limit < 1 || q.Limit > governance.SearchMaxHits {
+	if q.ProfileHash != v.hash || q.Limit < 1 || q.Limit > governance.SearchMaxHits {
 		return nil, errRecallInput
 	}
-	norm := 0.0
-	for _, f := range q.Vector {
-		n := float64(f)
-		if math.IsNaN(n) || math.IsInf(n, 0) {
-			return nil, errRecallInput
-		}
-		norm += n * n
-	}
-	if (v.profile.Distance == "cosinesimil" && norm == 0) || (v.profile.Normalization == "unit_l2" && math.Abs(norm-1) > 1e-3) {
+	if err := v.profile.ValidateVector(q.Vector); err != nil {
 		return nil, errRecallInput
 	}
-	filters, err := authorizedFilters(q.Space, q.Sequences, q.Withdrawn)
+	filters, err := authorizedFiltersWithSearch(q.Space, q.Sequences, q.Withdrawn, q.Filters)
 	if err != nil {
 		return nil, err
 	}

@@ -23,6 +23,88 @@ type testCleanupIndex struct {
 	target string // 隔离索引身份。
 }
 
+func TestPostgresDocumentDeleteHidesDocumentAndRetainsOriginal(t *testing.T) {
+	// 1. 在受限库登记待解析文档，分别验证角色与知识库内容授权。
+	f := newPublicationFixture(t)
+	kb := f.makeKB(t, "逻辑删除", false)
+	editor, editorID := acceptNewMember(t, f.h, issueMember(t, f.h, f.space, &f.owner, "delete-editor@example.test", "editor").URL, "editor")
+	viewer, viewerID := acceptNewMember(t, f.h, issueMember(t, f.h, f.space, &f.owner, "delete-viewer@example.test", "viewer").URL, "viewer")
+	admin, adminID := acceptNewMember(t, f.h, issueMember(t, f.h, f.space, &f.owner, "delete-admin@example.test", "admin").URL, "admin")
+	const readAccess = `{"content_access":true,"download_original":false}`
+	for _, memberID := range []string{editorID, viewerID} {
+		expect(t, call(f.h, http.MethodPut, kb+"/access-grants/"+memberID, readAccess, &f.owner, origin), http.StatusOK, "")
+	}
+	created := formalUpload(t, f.h, kb, &f.owner, "待删除.txt", "待删除原件")
+	expect(t, created, http.StatusAccepted, `"processing_status":"queued"`)
+	var result struct {
+		Document struct {
+			ID string `json:"id"` // 待删除逻辑文档 UUID。
+		} `json:"document"`
+	}
+	decodeResponse(t, created, &result)
+	path := kb + "/documents/" + result.Document.ID
+	expect(t, call(f.h, http.MethodDelete, path, "", &editor, origin), http.StatusForbidden, "forbidden")
+	expect(t, call(f.h, http.MethodDelete, path, "", &viewer, origin), http.StatusForbidden, "forbidden")
+	expect(t, call(f.h, http.MethodDelete, path, "", &admin, origin), http.StatusNotFound, "not_found")
+	expect(t, call(f.h, http.MethodPut, kb+"/access-grants/"+adminID, readAccess, &f.owner, origin), http.StatusOK, "")
+
+	// 2. 已授权的 Admin 删除后，文档和在途解析一并退出业务视图。
+	deleted := call(f.h, http.MethodDelete, path, "", &admin, origin)
+	expect(t, deleted, http.StatusAccepted, result.Document.ID)
+	expect(t, call(f.h, http.MethodGet, path, "", &f.owner, ""), http.StatusNotFound, "not_found")
+	expect(t, call(f.h, http.MethodGet, kb+"/documents", "", &f.owner, ""), http.StatusOK, `"items":[]`)
+
+	// 3. 保留原件与历史审计，未到保留期限的任务既不会投递，也不能通过旧队列载荷领取。
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_documents WHERE id=? AND deleted_at IS NOT NULL`, result.Document.ID)
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_document_versions WHERE document_id=? AND status='cancelled' AND dedup_released`, result.Document.ID)
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_governance_audit WHERE action='doc.delete' AND target_id=?`, result.Document.ID)
+	var taskID string
+	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT task_id FROM knowledge_document_deletion_tasks WHERE document_id=? AND purge_after IS NULL AND NOT done`, result.Document.ID).Row().Scan(&taskID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.store.PendingDocumentDeletions(f.ctx, 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("待保留的原件进入清理队列：%v / %v", pending, err)
+	}
+	worker := governance.DocumentDeletionWorker{Auth: f.svc, Objects: f.docs.Objects, Logger: f.logger}
+	if err := worker.Handle(f.ctx, publicationTask(governance.DocumentDeletionTask, taskID)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.docs.Objects.(testDocumentObjects)) != 1 {
+		t.Fatal("逻辑删除后原件未保留")
+	}
+}
+
+func TestPostgresDocumentDeleteCapturesUncommittedPublicationTarget(t *testing.T) {
+	// 1. 首次发布写入索引时按 Owner 身份删除，让事务先锁定并保留未提交目标。
+	f := newPublicationFixture(t)
+	kb := f.makeKB(t, "首发期间删除", false)
+	docID, _, attemptID := f.prepare(t, kb, "未完成首发文档", &f.owner, 1)
+	const target = "bm25_delete:fixture"
+	publisher := governance.PublicationWorker{Auth: f.svc, Logger: f.logger, Index: testPublicationIndex{
+		target: target,
+		write: func(governance.DocumentVersion, int64, []governance.PublicationChunk) error {
+			expect(t, call(f.h, http.MethodDelete, kb+"/documents/"+docID, "", &f.owner, origin), http.StatusAccepted, "")
+			return nil
+		},
+	}}
+	if err := publisher.Handle(f.ctx, publicationTask(governance.PublicationTask, attemptID)); err != nil {
+		t.Fatal(err)
+	}
+	f.state(t, attemptID, "blocked", "document_withdrawn", 0, 0, 0)
+
+	// 2. 清理 Worker 无需等待知识库首次发布，即可为残留切片写入清理屏障。
+	var cleanupID string
+	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT attempt_id FROM knowledge_withdrawal_cleanup WHERE document_id=? AND target=?`, docID, target).Row().Scan(&cleanupID); err != nil {
+		t.Fatal(err)
+	}
+	clean := governance.WithdrawalCleanupWorker{Auth: f.svc, Logger: f.logger, Index: testCleanupIndex{target: target}}
+	if err := clean.Handle(f.ctx, publicationTask(governance.WithdrawalCleanupTask, cleanupID)); err != nil {
+		t.Fatal(err)
+	}
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_withdrawal_cleanup WHERE attempt_id=? AND done AND cursor_id IS NOT NULL`, cleanupID)
+}
+
 func (s testCleanupIndex) Destination() string { return s.target }
 func (s testCleanupIndex) CleanWithdrawal(context.Context, governance.WithdrawalCleanup, []governance.CleanupChunk) error {
 	return nil
@@ -212,9 +294,12 @@ func TestPostgresDocumentLifecycleMigrationRetainsPublishedVersion(t *testing.T)
 	}
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_publications WHERE attempt_id=? AND closed_ordinal=0 AND acknowledged_ordinal=1 AND status='completed'`, attempt)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_withdrawal_cleanup WHERE document_id=? AND target='bm25_upgrade:fixture' AND NOT done`, withdrawn)
+	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_document_metadata_projections p
+	    JOIN knowledge_documents d ON d.id=p.document_id WHERE p.document_id=? AND p.target='bm25_upgrade:fixture'
+	      AND p.version_id=? AND p.metadata_version=1 AND p.schema_version=1 AND d.metadata_sync='pending'`, doc, version)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_document_attempts WHERE id=? AND status='cancelled' AND lease_id IS NULL AND lease_until IS NULL`, oldAttempt)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_document_versions WHERE id=? AND status='cancelled' AND error_code='document_withdrawn'`, inFlight)
-	assertCount(t, ctx, db, 18, `SELECT count(*) FROM knowledge_governance_migrations`)
+	assertCount(t, ctx, db, governanceMigrationCount, `SELECT count(*) FROM knowledge_governance_migrations`)
 	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_documents WHERE id=? AND source_url IS NULL`, doc)
 	assertCount(t, ctx, db, 0, `SELECT count(*) FROM knowledge_batch_item_state`)
 }

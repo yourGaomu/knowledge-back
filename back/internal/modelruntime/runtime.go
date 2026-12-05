@@ -166,6 +166,9 @@ func (e gatedEndpoint) PostJSON(ctx context.Context, operation string, input, ou
 	if errors.Is(err, modelegress.ErrLimited) {
 		return modelprovider.ErrLimited
 	}
+	if errors.Is(err, modelegress.ErrCredentialRejected) {
+		return modelprovider.ErrCredentialRejected
+	}
 	return err
 }
 

@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -121,7 +122,7 @@ func TestPostgresFormalDocumentFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	objects := testDocumentObjects{}
-	docs := &governance.DocumentService{Auth: svc, Objects: objects}
+	docs := &governance.DocumentService{Auth: svc, Objects: objects, MetadataFilteringEnabled: true}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	h := httpserver.New(logger)
 	if err := httpapi.Register(h, svc, origin, logger, docs, nil); err != nil {
@@ -143,6 +144,11 @@ func TestPostgresFormalDocumentFlow(t *testing.T) {
 	}
 	kb := makeKB("Scoped docs")
 	other := makeKB("Other docs")
+	tagsPath := kb + "/tags"
+	// 1. 标签目录与正文访问使用同一知识库权限；空目录稳定返回数组，受限库不泄漏标签。
+	expect(t, call(h, "GET", tagsPath, "", &owner, ""), 200, `"tags":[]`)
+	expect(t, call(h, "GET", tagsPath, "", &viewer, ""), 404, "not_found")
+	expect(t, call(h, "GET", tagsPath+"?q="+strings.Repeat("a", 65), "", &owner, ""), 422, "validation_failed")
 	grant := func(id, text string) {
 		t.Helper()
 		expect(t, call(h, "PUT", kb+"/access-grants/"+id, text, &owner, origin), 200, "")
@@ -152,11 +158,18 @@ func TestPostgresFormalDocumentFlow(t *testing.T) {
 	const revoke = `{"content_access":false,"download_original":false}`
 	grant(viewerID, read)
 	grant(editorID, read)
+	expect(t, call(h, "GET", tagsPath, "", &viewer, ""), 200, `"tags":[]`)
 	const original = "原件独有内容"
 	// 1. 仅可编辑成员能上传。重复上传不留多余对象；相同原件可上传至另一库。
 	expect(t, formalUpload(t, h, kb, &viewer, "制度.pdf", original), 403, "forbidden")
 	w := formalUpload(t, h, kb, &editor, "制度.pdf", original)
 	expect(t, w, 202, `"processing_status":"queued"`)
+	// 2. 标签来自 PostgreSQL 文档权威数据；支持子串补全并返回按文档去重的计数。
+	expect(t, call(h, "GET", tagsPath, "", &owner, ""), 200, `"name":"合成","count":1`)
+	expect(t, call(h, "GET", tagsPath, "", &viewer, ""), 200, `"name":"合成","count":1`)
+	expect(t, call(h, "GET", tagsPath+"?q=%E5%90%88", "", &owner, ""), 200, `"name":"合成","count":1`)
+	expect(t, call(h, "GET", tagsPath+"?q=%E4%B8%8D%E5%AD%98%E5%9C%A8", "", &owner, ""), 200, `"tags":[]`)
+	expect(t, call(h, "GET", other+"/tags", "", &owner, ""), 200, `"tags":[]`)
 	var result struct {
 		Document struct {
 			ID string `json:"id"`
@@ -168,12 +181,36 @@ func TestPostgresFormalDocumentFlow(t *testing.T) {
 	decodeResponse(t, w, &result)
 	docID, vID := result.Document.ID, result.Version.ID
 	vPath := kb + "/versions/" + vID
+	// 2. 文档元数据写入先按库 Schema 校验，再按 metadata_version 原子保存；Editor 可编辑但 Viewer 不可写。
+	metadataSchema := call(h, "PUT", kb+"/metadata-fields", `{"expected_schema_version":1,"fields":[{"key":"department","label":"适用部门","type":"keyword","required":false,"filterable":true,"enum_values":["财务","研发"]},{"key":"amount","label":"金额","type":"number","required":false,"filterable":true}]}`, &owner, origin)
+	expect(t, metadataSchema, 200, `"version":2`)
+	patchBody := `{"metadata":{"department":"财务","amount":125.5},"expected_metadata_version":1}`
+	patched := call(h, "PATCH", kb+"/documents/"+docID, patchBody, &editor, origin)
+	expect(t, patched, 200, `"metadata_version":2`)
+	expect(t, patched, 200, `"department":"财务"`)
+	expect(t, call(h, "PATCH", kb+"/documents/"+docID, patchBody, &editor, origin), 409, "stale_metadata_version")
+	expect(t, call(h, "PATCH", kb+"/documents/"+docID, `{"metadata":{"department":"销售"},"expected_metadata_version":2}`, &editor, origin), 422, "validation_failed")
+	expect(t, call(h, "PATCH", kb+"/documents/"+docID, `{"metadata":{"department":"研发"},"expected_metadata_version":2}`, &viewer, origin), 403, "forbidden")
+	var metadataJSON []byte
+	var metadataVersion int
+	var metadataSync string
+	if err := db.WithContext(ctx).Raw(`SELECT metadata_values,metadata_version,metadata_sync FROM knowledge_documents WHERE id=?`, docID).Row().Scan(&metadataJSON, &metadataVersion, &metadataSync); err != nil {
+		t.Fatal(err)
+	}
+	var persistedMetadata map[string]any
+	if err := json.Unmarshal(metadataJSON, &persistedMetadata); err != nil || metadataVersion != 2 || persistedMetadata["department"] != "财务" || metadataSync != "synced" {
+		t.Fatalf("元数据权威状态不正确：version=%d sync=%s values=%s err=%v", metadataVersion, metadataSync, metadataJSON, err)
+	}
+	assertCount(t, ctx, db, 1, `SELECT count(*) FROM knowledge_governance_audit WHERE action='doc.metadata.update' AND target_id=?`, docID)
+	assertCount(t, ctx, db, 0, `SELECT count(*) FROM knowledge_governance_audit WHERE action='doc.metadata.update' AND target_id=? AND changes::text LIKE '%财务%'`, docID)
 	duplicate := formalUpload(t, h, kb, &owner, "副本.pdf", original)
 	expect(t, duplicate, 409, `"existing_document_id":"`+docID+`"`)
 	if len(objects) != 1 {
 		t.Fatal("重复提交残留对象")
 	}
 	expect(t, formalUpload(t, h, other, &owner, "其他.pdf", original), 202, "")
+	expect(t, call(h, "GET", other+"/tags", "", &owner, ""), 200, `"name":"合成","count":1`)
+	expect(t, call(h, "GET", tagsPath, "", &owner, ""), 200, `"name":"合成","count":1`)
 	expect(t, call(h, "GET", other+"/versions/"+vID+"/ir", "", &owner, ""), 404, "not_found")
 	expect(t, call(h, "GET", vPath+"/ir", "", &viewer, ""), 409, "version_state_conflict")
 	expect(t, call(h, "GET", vPath+"/original", "", &viewer, ""), 403, "forbidden")

@@ -42,7 +42,8 @@ func (t txStore) AuditSpace(ctx context.Context, actor, space, requestID string,
 		return err
 	}
 	metadata := governance.AuditMetadataFromContext(ctx)
+	ref, actorType, actorName := auditActor(metadata, actor)
 	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit
-	    (actor_id,actor_ref,actor_type,space_id,action,request_id,target_id,resource_type,ip,user_agent,changes)
-	    VALUES(?,?,'user',?,'space.update',?,?, 'space',NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, actor, space, requestID, space, metadata.IP, metadata.UserAgent, string(encoded)).Error
+	    (actor_id,actor_ref,actor_type,actor_name,space_id,action,request_id,target_id,resource_type,ip,user_agent,changes)
+	    VALUES(?,?,?,NULLIF(?,''),?,'space.update',?,?, 'space',NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, ref, actorType, actorName, space, requestID, space, metadata.IP, metadata.UserAgent, string(encoded)).Error
 }

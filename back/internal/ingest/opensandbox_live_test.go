@@ -116,14 +116,28 @@ func TestOpenSandboxLiveParserRoundTrip(t *testing.T) {
 		t.Fatalf("隔离 OpenSandbox 解析往返失败：%v", err)
 	}
 
-	// 2. 校验沙盒回传了可用的 IR 正文和来源，而不只确认容器命令退出成功。
+	// 2. 校验沙盒回传了可用的 IR 正文及来源行号。
+	found := false
 	for _, block := range blocks {
 		if strings.Contains(block.Text, expected) {
 			if block.Source.Line == 0 {
 				t.Fatal("解析往返结果缺少 Markdown 行来源")
 			}
-			return
+			found = true
+			break
 		}
 	}
-	t.Fatalf("隔离 OpenSandbox 未回传预期解析正文，切片数：%d", len(blocks))
+	if !found {
+		t.Fatalf("隔离 OpenSandbox 未回传预期解析正文，切片数：%d", len(blocks))
+	}
+
+	// 3. 使用新的隔离沙盒渲染 PDF 空白尾页，验收 PNG 及真实总页数的回传。
+	pdf, err := os.ReadFile("testdata/two-page-preview.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := parser.PreviewPDF(ctx, pdf, 2)
+	if err != nil || preview.PageCount != 2 || len(preview.PNG) == 0 {
+		t.Fatalf("隔离 OpenSandbox PDF 预览往返失败：%v", err)
+	}
 }

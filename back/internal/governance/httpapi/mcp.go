@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,6 +80,10 @@ func (h *handler) createMCPToken(c *gin.Context) {
 	if !h.decode(c.Writer, c.Request, &in) {
 		return
 	}
+	if slices.Contains(in.Tools, governance.MCPToolQueryGraph) && (h.search == nil || h.search.Graph == nil) {
+		h.fail(c.Writer, c.Request, governance.ErrValidation)
+		return
+	}
 	result, err := h.service.MCPCreateToken(c.Request.Context(), cookieSecret(c.Request), c.Param("space"), requestID(c.Request), governance.MCPTokenMutation{
 		Name: in.Name, Scope: governance.MCPTokenScope{Mode: in.KBScope.Mode, KBIDs: in.KBScope.KBIDs}, Tools: in.Tools, RateLimitPerMinute: in.RateLimitPerMinute, MaxResponseTokens: in.MaxResponseTokens, ExpiresInDays: in.ExpiresInDays,
 	})
@@ -94,7 +99,7 @@ func (h *handler) updateMCPToken(c *gin.Context) {
 	if !h.decode(c.Writer, c.Request, &in) {
 		return
 	}
-	if in.ExpiresInDays != nil {
+	if in.ExpiresInDays != nil || (slices.Contains(in.Tools, governance.MCPToolQueryGraph) && (h.search == nil || h.search.Graph == nil)) {
 		h.fail(c.Writer, c.Request, governance.ErrValidation)
 		return
 	}

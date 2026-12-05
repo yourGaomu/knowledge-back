@@ -44,6 +44,11 @@ class ParserStub(object):
                 request_serializer=parser_dot_v1_dot_parser__pb2.StatusRequest.SerializeToString,
                 response_deserializer=parser_dot_v1_dot_parser__pb2.StatusResponse.FromString,
                 _registered_method=True)
+        self.PreviewPDF = channel.unary_unary(
+                '/knowledge.parser.v1.Parser/PreviewPDF',
+                request_serializer=parser_dot_v1_dot_parser__pb2.PDFPreviewRequest.SerializeToString,
+                response_deserializer=parser_dot_v1_dot_parser__pb2.PDFPreviewResponse.FromString,
+                _registered_method=True)
 
 
 class ParserServicer(object):
@@ -62,6 +67,13 @@ class ParserServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PreviewPDF(self, request, context):
+        """按受信 Go 进程的授权裁决读取 PDF 总页数或渲染一个派生 PNG 页面。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ParserServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -74,6 +86,11 @@ def add_ParserServicer_to_server(servicer, server):
                     servicer.Status,
                     request_deserializer=parser_dot_v1_dot_parser__pb2.StatusRequest.FromString,
                     response_serializer=parser_dot_v1_dot_parser__pb2.StatusResponse.SerializeToString,
+            ),
+            'PreviewPDF': grpc.unary_unary_rpc_method_handler(
+                    servicer.PreviewPDF,
+                    request_deserializer=parser_dot_v1_dot_parser__pb2.PDFPreviewRequest.FromString,
+                    response_serializer=parser_dot_v1_dot_parser__pb2.PDFPreviewResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -130,6 +147,33 @@ class Parser(object):
             '/knowledge.parser.v1.Parser/Status',
             parser_dot_v1_dot_parser__pb2.StatusRequest.SerializeToString,
             parser_dot_v1_dot_parser__pb2.StatusResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PreviewPDF(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/knowledge.parser.v1.Parser/PreviewPDF',
+            parser_dot_v1_dot_parser__pb2.PDFPreviewRequest.SerializeToString,
+            parser_dot_v1_dot_parser__pb2.PDFPreviewResponse.FromString,
             options,
             channel_credentials,
             insecure,

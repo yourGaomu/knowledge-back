@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16parser/v1/parser.proto\x12\x13knowledge.parser.v1\"\x0f\n\rStatusRequest\"\xc9\x01\n\x0eStatusResponse\x12\r\n\x05ready\x18\x01 \x01(\x08\x12\x32\n\x07\x65ngines\x18\x02 \x03(\x0b\x32!.knowledge.parser.v1.EngineStatus\x12\x16\n\x0emax_concurrent\x18\x03 \x01(\r\x12\x16\n\x0emax_file_bytes\x18\x04 \x01(\r\x12\x18\n\x10max_result_bytes\x18\x05 \x01(\r\x12\x12\n\nmax_blocks\x18\x06 \x01(\r\x12\x16\n\x0emax_text_bytes\x18\x07 \x01(\r\"\x9c\x01\n\x0c\x45ngineStatus\x12\x11\n\tengine_id\x18\x01 \x01(\t\x12\x12\n\nir_version\x18\x02 \x01(\r\x12\x12\n\nextensions\x18\x03 \x03(\t\x12\n\n\x02ok\x18\x04 \x01(\x04\x12\x0f\n\x07invalid\x18\x05 \x01(\x04\x12\x0e\n\x06\x66\x61iled\x18\x06 \x01(\x04\x12\x12\n\nelapsed_ms\x18\x07 \x01(\x04\x12\x10\n\x08\x63\x61nceled\x18\x08 \x01(\x04\"1\n\x0cParseRequest\x12\x10\n\x08\x66ilename\x18\x01 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x02 \x01(\x0c\"z\n\x06Source\x12\x0c\n\x04page\x18\x01 \x01(\r\x12\x0f\n\x07heading\x18\x02 \x01(\t\x12\x0c\n\x04line\x18\x03 \x01(\r\x12\r\n\x05sheet\x18\x04 \x01(\t\x12\x0b\n\x03row\x18\x05 \x01(\r\x12\x14\n\x0cheading_path\x18\x06 \x03(\t\x12\x11\n\tparagraph\x18\x07 \x01(\r\"\xc5\x01\n\x05\x42lock\x12\x0c\n\x04text\x18\x01 \x01(\t\x12+\n\x06source\x18\x02 \x01(\x0b\x32\x1b.knowledge.parser.v1.Source\x12,\n\x04kind\x18\x03 \x01(\x0e\x32\x1e.knowledge.parser.v1.BlockKind\x12\x15\n\rheading_level\x18\x04 \x01(\r\x12\x10\n\x08table_id\x18\x05 \x01(\r\x12\x14\n\x0ctable_header\x18\x06 \x01(\x08\x12\x14\n\x0c\x63olumn_count\x18\x07 \x01(\r\";\n\rParseResponse\x12*\n\x06\x62locks\x18\x01 \x03(\x0b\x32\x1a.knowledge.parser.v1.Block*\x88\x01\n\tBlockKind\x12\x1a\n\x16\x42LOCK_KIND_UNSPECIFIED\x10\x00\x12\x16\n\x12\x42LOCK_KIND_HEADING\x10\x01\x12\x18\n\x14\x42LOCK_KIND_PARAGRAPH\x10\x02\x12\x18\n\x14\x42LOCK_KIND_TABLE_ROW\x10\x03\x12\x13\n\x0f\x42LOCK_KIND_CODE\x10\x04\x32\xab\x01\n\x06Parser\x12N\n\x05Parse\x12!.knowledge.parser.v1.ParseRequest\x1a\".knowledge.parser.v1.ParseResponse\x12Q\n\x06Status\x12\".knowledge.parser.v1.StatusRequest\x1a#.knowledge.parser.v1.StatusResponseB#Z!myai-knowledge/parser/v1;parserv1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x16parser/v1/parser.proto\x12\x13knowledge.parser.v1\"2\n\x11PDFPreviewRequest\x12\x0f\n\x07\x63ontent\x18\x01 \x01(\x0c\x12\x0c\n\x04page\x18\x02 \x01(\r\"5\n\x12PDFPreviewResponse\x12\x12\n\npage_count\x18\x01 \x01(\r\x12\x0b\n\x03png\x18\x02 \x01(\x0c\"\x0f\n\rStatusRequest\"\xc9\x01\n\x0eStatusResponse\x12\r\n\x05ready\x18\x01 \x01(\x08\x12\x32\n\x07\x65ngines\x18\x02 \x03(\x0b\x32!.knowledge.parser.v1.EngineStatus\x12\x16\n\x0emax_concurrent\x18\x03 \x01(\r\x12\x16\n\x0emax_file_bytes\x18\x04 \x01(\r\x12\x18\n\x10max_result_bytes\x18\x05 \x01(\r\x12\x12\n\nmax_blocks\x18\x06 \x01(\r\x12\x16\n\x0emax_text_bytes\x18\x07 \x01(\r\"\x9c\x01\n\x0c\x45ngineStatus\x12\x11\n\tengine_id\x18\x01 \x01(\t\x12\x12\n\nir_version\x18\x02 \x01(\r\x12\x12\n\nextensions\x18\x03 \x03(\t\x12\n\n\x02ok\x18\x04 \x01(\x04\x12\x0f\n\x07invalid\x18\x05 \x01(\x04\x12\x0e\n\x06\x66\x61iled\x18\x06 \x01(\x04\x12\x12\n\nelapsed_ms\x18\x07 \x01(\x04\x12\x10\n\x08\x63\x61nceled\x18\x08 \x01(\x04\"1\n\x0cParseRequest\x12\x10\n\x08\x66ilename\x18\x01 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x02 \x01(\x0c\"z\n\x06Source\x12\x0c\n\x04page\x18\x01 \x01(\r\x12\x0f\n\x07heading\x18\x02 \x01(\t\x12\x0c\n\x04line\x18\x03 \x01(\r\x12\r\n\x05sheet\x18\x04 \x01(\t\x12\x0b\n\x03row\x18\x05 \x01(\r\x12\x14\n\x0cheading_path\x18\x06 \x03(\t\x12\x11\n\tparagraph\x18\x07 \x01(\r\"\xc5\x01\n\x05\x42lock\x12\x0c\n\x04text\x18\x01 \x01(\t\x12+\n\x06source\x18\x02 \x01(\x0b\x32\x1b.knowledge.parser.v1.Source\x12,\n\x04kind\x18\x03 \x01(\x0e\x32\x1e.knowledge.parser.v1.BlockKind\x12\x15\n\rheading_level\x18\x04 \x01(\r\x12\x10\n\x08table_id\x18\x05 \x01(\r\x12\x14\n\x0ctable_header\x18\x06 \x01(\x08\x12\x14\n\x0c\x63olumn_count\x18\x07 \x01(\r\";\n\rParseResponse\x12*\n\x06\x62locks\x18\x01 \x03(\x0b\x32\x1a.knowledge.parser.v1.Block*\x88\x01\n\tBlockKind\x12\x1a\n\x16\x42LOCK_KIND_UNSPECIFIED\x10\x00\x12\x16\n\x12\x42LOCK_KIND_HEADING\x10\x01\x12\x18\n\x14\x42LOCK_KIND_PARAGRAPH\x10\x02\x12\x18\n\x14\x42LOCK_KIND_TABLE_ROW\x10\x03\x12\x13\n\x0f\x42LOCK_KIND_CODE\x10\x04\x32\x8a\x02\n\x06Parser\x12N\n\x05Parse\x12!.knowledge.parser.v1.ParseRequest\x1a\".knowledge.parser.v1.ParseResponse\x12Q\n\x06Status\x12\".knowledge.parser.v1.StatusRequest\x1a#.knowledge.parser.v1.StatusResponse\x12]\n\nPreviewPDF\x12&.knowledge.parser.v1.PDFPreviewRequest\x1a\'.knowledge.parser.v1.PDFPreviewResponseB#Z!myai-knowledge/parser/v1;parserv1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,22 +32,26 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'parser.v1.parser_pb2', _glo
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'Z!myai-knowledge/parser/v1;parserv1'
-  _globals['_BLOCKKIND']._serialized_start=864
-  _globals['_BLOCKKIND']._serialized_end=1000
-  _globals['_STATUSREQUEST']._serialized_start=47
-  _globals['_STATUSREQUEST']._serialized_end=62
-  _globals['_STATUSRESPONSE']._serialized_start=65
-  _globals['_STATUSRESPONSE']._serialized_end=266
-  _globals['_ENGINESTATUS']._serialized_start=269
-  _globals['_ENGINESTATUS']._serialized_end=425
-  _globals['_PARSEREQUEST']._serialized_start=427
-  _globals['_PARSEREQUEST']._serialized_end=476
-  _globals['_SOURCE']._serialized_start=478
-  _globals['_SOURCE']._serialized_end=600
-  _globals['_BLOCK']._serialized_start=603
-  _globals['_BLOCK']._serialized_end=800
-  _globals['_PARSERESPONSE']._serialized_start=802
-  _globals['_PARSERESPONSE']._serialized_end=861
-  _globals['_PARSER']._serialized_start=1003
-  _globals['_PARSER']._serialized_end=1174
+  _globals['_BLOCKKIND']._serialized_start=971
+  _globals['_BLOCKKIND']._serialized_end=1107
+  _globals['_PDFPREVIEWREQUEST']._serialized_start=47
+  _globals['_PDFPREVIEWREQUEST']._serialized_end=97
+  _globals['_PDFPREVIEWRESPONSE']._serialized_start=99
+  _globals['_PDFPREVIEWRESPONSE']._serialized_end=152
+  _globals['_STATUSREQUEST']._serialized_start=154
+  _globals['_STATUSREQUEST']._serialized_end=169
+  _globals['_STATUSRESPONSE']._serialized_start=172
+  _globals['_STATUSRESPONSE']._serialized_end=373
+  _globals['_ENGINESTATUS']._serialized_start=376
+  _globals['_ENGINESTATUS']._serialized_end=532
+  _globals['_PARSEREQUEST']._serialized_start=534
+  _globals['_PARSEREQUEST']._serialized_end=583
+  _globals['_SOURCE']._serialized_start=585
+  _globals['_SOURCE']._serialized_end=707
+  _globals['_BLOCK']._serialized_start=710
+  _globals['_BLOCK']._serialized_end=907
+  _globals['_PARSERESPONSE']._serialized_start=909
+  _globals['_PARSERESPONSE']._serialized_end=968
+  _globals['_PARSER']._serialized_start=1110
+  _globals['_PARSER']._serialized_end=1376
 # @@protoc_insertion_point(module_scope)

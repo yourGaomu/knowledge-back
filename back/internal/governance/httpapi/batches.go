@@ -85,11 +85,11 @@ func (h *handler) createBatch(c *gin.Context) {
 		}
 		b.Total = *in.Total
 		if in.Meta != nil {
-			if len(in.Meta.Builtin) > 0 || len(in.Meta.Metadata) > 0 {
-				h.fail(w, r, governance.ErrValidation)
-				return
-			}
-			b.Meta = governance.BatchMeta{Title: in.Meta.Title, Tags: in.Meta.Tags}
+			builtin, err := decodeMetadataValues(in.Meta.Builtin)
+			if err != nil { h.fail(w, r, governance.ErrValidation); return }
+			metadata, err := decodeMetadataValues(in.Meta.Metadata)
+			if err != nil { h.fail(w, r, governance.ErrValidation); return }
+			b.Meta = governance.BatchMeta{Title: in.Meta.Title, Tags: in.Meta.Tags, Builtin: builtin, Metadata: metadata}
 		}
 	case "reparse":
 		if in.Total != nil || in.Meta != nil || in.Versions != nil {

@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -52,6 +53,7 @@ type KnowledgeBase struct {
 	PublicationTarget string        // 已绑定的 BM25 物理索引身份，仅供内部发布校验。
 	VectorProfileHash string        // 完整 Embedding Profile 摘要；同维但摘要不同的空间不得混检。
 	VectorTarget      string        // 已绑定的向量物理索引身份；首次发布前为空。
+	Reindexing        bool          // 存在待应用的向量索引重建，当前索引仍由活动绑定决定。
 }
 
 type KBGrant struct {
@@ -78,11 +80,30 @@ type KBFilter struct {
 	Management bool   // 是否请求管理视图。
 }
 
+// TagCount 描述单个知识库标签及包含该标签的非撤下文档数量。
+type TagCount struct {
+	Name  string // 标签规范文本，供筛选和自动补全展示。
+	Count int    // 当前非撤下文档中包含此标签的文档数。
+}
+
 // KBReader 提供同一事务中的会话、库和授权事实。
 type KBReader interface {
 	DocumentReader
 	BatchReader
 	ChunkReader
+	MetadataSchemaReader
+	SpaceModelReader
+	KBModelSettingsReader
+	KBEmbeddingSettingsReader
+	KBGraphSettingsReader
+	GraphProjectionReader
+	GraphStatusReader
+	EmbeddingBackfillReader
+	PublicationReader
+	// Member 根据空间和用户 UUID 读取当前成员角色及账号状态。
+	Member(ctx context.Context, space, user string) (Member, error)
+	// Space 根据 UUID 返回权威空间状态。
+	Space(ctx context.Context, space string) (Space, error)
 	// WithdrawnVersions 返回当前授权库中已撤下文档的版本 UUID，多取一条用于截断检测。
 	WithdrawnVersions(ctx context.Context, space string, kbs []string, limit int) ([]string, error)
 	// SearchPassages 批量回查限定空间、已授权库内仍生效的候选切片；丢弃越界或未发布的候选。
@@ -91,7 +112,9 @@ type KBReader interface {
 	AuditLogs(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
 	// MCPCallStats 聚合指定空间内单个 MCP Token 的工具调用，不读取查询或正文。
 	MCPCallStats(ctx context.Context, space, tokenID string, from time.Time) (MCPCallStats, error)
-	// Session 按会话摘要和当前时间返回有效账号及空间关系。
+	// MCPTokenByDigest 按 Bearer 摘要和有效期，在当前快照中返回已校验空间成员关系的 MCP 凭证。
+	MCPTokenByDigest(ctx context.Context, digest []byte, at time.Time) (MCPToken, error)
+	// Session 按会话或 API Token 摘要和当前时间返回有效账号及空间关系；此只读快照不更新时间戳。
 	Session(ctx context.Context, digest []byte, at time.Time) (Identity, error)
 	// KB 按空间及库 UUID 读取库，不存在时返回 ErrNotFound。
 	KB(ctx context.Context, space, id string) (KnowledgeBase, error)
@@ -105,6 +128,8 @@ type KBReader interface {
 	Grant(ctx context.Context, space, kb, user string) (KBGrant, error)
 	// Grants 返回指定库的有效成员显式授权清单。
 	Grants(ctx context.Context, space, kb string) ([]KBGrant, error)
+	// ListTags 接收 space/kb UUID、可选子串 query 和 1–100 的 limit；返回标签及包含该标签的非撤下文档数，无匹配返回空数组。
+	ListTags(ctx context.Context, space, kb, query string, limit int) ([]TagCount, error)
 }
 
 // EffectiveKBAccess 根据当前空间角色、可见性和授权计算有效的读、下载和管理权限。
@@ -140,6 +165,10 @@ func (s *Service) ReadableSpaceStats(ctx context.Context, secret, space string) 
 
 // ListKBs 验证会话和管理视图资格，返回分页结果（多取一条）。
 func (s *Service) ListKBs(ctx context.Context, secret, space string, f KBFilter) ([]KnowledgeBase, error) {
+	// 1. 显式选库的 MCP 调用逐库读取，避免全空间分页混入凭证范围之外的库。
+	if call, ok := ctx.Value(mcpReadKey{}).(mcpReadScope); ok && call.token.Scope.Mode == "selected" {
+		return nil, ErrForbidden
+	}
 	if f.Limit < 1 || f.Limit > 100 || (f.After != "" && !kbUUID(f.After)) || !kbText(f.Query, 200) ||
 		(f.Status != "" && f.Status != Active && f.Status != "archived") || (f.Management && strings.HasPrefix(f.Sort, "documents")) {
 		return nil, ErrValidation
@@ -193,7 +222,7 @@ func (s *Service) CreateKB(ctx context.Context, secret, space, requestID string,
 	}
 	err := s.memberWrite(ctx, secret, space, func(tx Tx, actor User, m Membership) error {
 		// 1. 校验当前管理权限后，建库并初始化受限库创建者的内容授权。
-		if channels.Vector && !channels.BM25 {
+		if channels.Graph || (channels.Vector && !channels.BM25) {
 			return ErrValidation
 		}
 		if channels.Vector && s.vectorProfileHash == "" {
@@ -259,6 +288,28 @@ func (s *Service) ListKBGrants(ctx context.Context, secret, space, id string) ([
 	return items, err
 }
 
+// ListKBTags 按当前会话的知识库内容读取权限返回标签自动补全候选。
+// 入参为会话凭证、空间及知识库 UUID 和可选前缀/子串查询；查询最多 64 字符。
+// 出参按文档数倒序返回至多 100 个标签，越权库统一返回 ErrNotFound。
+func (s *Service) ListKBTags(ctx context.Context, secret, space, id, query string) ([]TagCount, error) {
+	query = strings.TrimSpace(query)
+	if !kbText(query, 64) {
+		return nil, ErrValidation
+	}
+	var tags []TagCount
+	err := s.kbRead(ctx, secret, space, func(r KBReader, actor User, m Membership) error {
+		// 1. 先校验知识库当前可读范围，避免标签目录泄漏受限库元数据。
+		if _, err := scopedKB(ctx, r, space, id, actor.ID, m.Role, false); err != nil {
+			return err
+		}
+		// 2. 在同一授权快照查询标签投影，仅对当前活动库的非撤下文档计数。
+		var err error
+		tags, err = r.ListTags(ctx, space, id, query, 100)
+		return err
+	})
+	return tags, err
+}
+
 // SetKBGrant 替换当前有效成员的两项授权，返回更新结果；完全撤销时删除授权行。
 func (s *Service) SetKBGrant(ctx context.Context, secret, space, id, user, requestID string, content, download, confirm bool) (KBGrant, error) {
 	var result KBGrant
@@ -320,6 +371,15 @@ func (s *Service) kbRead(ctx context.Context, secret, space string, fn func(KBRe
 		return ErrUnauthenticated
 	}
 	return s.store.ReadKB(ctx, func(r KBReader) error {
+		// 1. MCP 工具只在通过专用认证的上下文中取得当前空间的内容读取权限。
+		if call, ok := ctx.Value(mcpReadKey{}).(mcpReadScope); ok {
+			token, err := call.revalidate(ctx, r, digest, space)
+			if err != nil {
+				return err
+			}
+			return fn(r, token.Owner, Membership{Space: Space{ID: token.SpaceID, Status: Active}, Role: Viewer})
+		}
+		// 2. 浏览器会话和管理 API Token 按当前成员角色执行。
 		identity, err := r.Session(ctx, digest, now())
 		if err != nil {
 			return err
@@ -333,6 +393,11 @@ func (s *Service) kbRead(ctx context.Context, secret, space string, fn func(KBRe
 }
 
 func scopedKB(ctx context.Context, r KBReader, space, id, user, role string, management bool) (KnowledgeBase, error) {
+	// 1. MCP 只读上下文同时限制目标空间和知识库，即使调用方漏掉单库校验也不扩大权限。
+	if call, ok := ctx.Value(mcpReadKey{}).(mcpReadScope); ok &&
+		(space != call.token.SpaceID || (call.token.Scope.Mode == "selected" && !slices.Contains(call.token.Scope.KBIDs, strings.ToLower(id)))) {
+		return KnowledgeBase{}, ErrForbidden
+	}
 	if management && !kbManager(role) {
 		return KnowledgeBase{}, ErrForbidden
 	}

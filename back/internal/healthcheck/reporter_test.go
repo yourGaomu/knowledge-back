@@ -2,12 +2,111 @@ package healthcheck
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hibiken/asynq"
 )
+
+// TestBackgroundProbeCachesSanitizedResult 验证高耗时探针由后台刷新且快照不泄露依赖错误。
+func TestBackgroundProbeCachesSanitizedResult(t *testing.T) {
+	// 1. 首次检查前返回 unknown；后台探针执行一次后更新为脱敏的 degraded 状态。
+	var calls atomic.Int32
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	probe, err := NewBackgroundProbe("parser_heavy", time.Hour, time.Second, func(context.Context) (string, error) {
+		calls.Add(1)
+		return "", errors.New("sandbox://secret-token/control-plane")
+	}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial := probe.Snapshot(); initial.Status != statusUnknown {
+		t.Fatalf("后台探针尚未运行时状态应为 unknown：%+v", initial)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		probe.Run(ctx)
+	}()
+	deadline := time.After(time.Second)
+	for probe.Snapshot().Status == statusUnknown {
+		select {
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatal("后台探针未更新状态")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	state := probe.Snapshot()
+	if state.Status != statusDegraded || state.Message != "独立解析探针失败" ||
+		strings.Contains(state.Message, "secret-token") || calls.Load() != 1 {
+		cancel()
+		<-done
+		t.Fatalf("后台探针状态未脱敏或执行次数不符：%+v", state)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("取消上下文后探针未退出")
+	}
+}
+
+// TestReporterReadsBackgroundParserSnapshot 验证管理健康请求仅读取缓存而不触发昂贵检查。
+func TestReporterReadsBackgroundParserSnapshot(t *testing.T) {
+	// 1. 为已完成的独立解析合成探针提供只读状态快照和会失败的直接探针。
+	var directCalls atomic.Int32
+	reporter := NewReporter(Dependencies{
+		ParserHeavy: func(context.Context) (string, error) {
+			directCalls.Add(1)
+			return "", errors.New("unexpected direct check")
+		},
+		ParserHeavySnapshot: func() Component {
+			return Component{Name: "parser_heavy", Status: statusOK, Message: "合成文档解析正常"}
+		},
+	})
+	// 2. 报告器须使用后台快照并保留脱敏状态。
+	report := reporter.Snapshot(context.Background())
+	if got := report.Components[len(report.Components)-1]; got.Name != "parser_heavy" || got.Status != statusOK {
+		t.Fatalf("后台解析探针快照未进入健康报告：%+v", got)
+	}
+	if directCalls.Load() != 0 {
+		t.Fatal("健康请求直接执行了后台沙盒探针")
+	}
+}
+
+// TestMetricsOmissionAndZeroSerialization 验证未知指标省略而已装配能力的真实零值保留。
+func TestMetricsOmissionAndZeroSerialization(t *testing.T) {
+	// 1. 未配置持久化读取器时不能序列化出空指标对象。
+	unknown, err := json.Marshal(NewReporter(Dependencies{}).Snapshot(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(unknown), `"metrics"`) {
+		t.Fatalf("未知指标不应输出占位对象：%s", unknown)
+	}
+
+	// 2. MCP 已装配且真实调用量为 0 时必须保留该数值，不得把它当成未知。
+	zero := int64(0)
+	reporter := NewReporter(Dependencies{Metrics: func(context.Context, time.Time) (Metrics, error) {
+		return Metrics{MCPCalls: &zero}, nil
+	}})
+	encoded, err := json.Marshal(reporter.Snapshot(context.Background()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"mcp_calls_1h":0`) {
+		t.Fatalf("已知零值被省略：%s", encoded)
+	}
+}
 
 type inspectorFixture struct {
 	queueInfo *asynq.QueueInfo

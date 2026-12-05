@@ -26,6 +26,9 @@ const (
 var ErrChunkLimit = errors.New("表格行或表头超出切片上限")
 var errChunkInput = errors.New("切片输入超出 IR 预算")
 
+// StructuredChunkLimits 无入参，返回内置结构切片的最大字符数和最大重叠字符数。
+func StructuredChunkLimits() (maxChars, overlapChars int) { return chunkRunes, chunkOverlapRunes }
+
 // Chunker 接收同一个文档版本的有序 IR，返回带原文定位的切片或失败。
 type Chunker interface {
 	Split([]Block) ([]Chunk, error)

@@ -17,7 +17,11 @@ func (s Store) ReadKB(ctx context.Context, fn func(governance.KBReader) error) e
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return fn(txStore{tx}) }, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 }
 
-const kbColumns = `k.id,k.space_id,k.name,k.description,k.tags,k.status,k.visibility,k.bm25,k.vector,k.graph,k.created_by,u.display_name,k.created_at,k.updated_at,k.published_seq,COALESCE(k.publication_target,'') AS publication_target,COALESCE(k.vector_profile_hash,'') AS vector_profile_hash,COALESCE(k.vector_publication_target,'') AS vector_publication_target`
+const kbColumns = `k.id,k.space_id,k.name,k.description,k.tags,k.status,k.visibility,k.bm25,k.vector,
+    EXISTS(SELECT 1 FROM knowledge_kb_graph_settings g WHERE (g.space_id,g.kb_id)=(k.space_id,k.id) AND g.enabled) AS graph,
+    k.created_by,u.display_name,k.created_at,k.updated_at,k.published_seq,COALESCE(k.publication_target,'') AS publication_target,COALESCE(k.vector_profile_hash,'') AS vector_profile_hash,COALESCE(k.vector_publication_target,'') AS vector_publication_target,
+    EXISTS(SELECT 1 FROM knowledge_kb_embedding_settings e JOIN knowledge_kb_embedding_rebuilds j ON j.id=e.pending_rebuild_id
+        WHERE e.space_id=k.space_id AND e.kb_id=k.id AND j.status IN ('pending','running','ready')) AS reindexing`
 
 // KB 按空间和 ID 读取未删除的知识库。
 func (t txStore) KB(ctx context.Context, space, id string) (governance.KnowledgeBase, error) {
@@ -35,7 +39,7 @@ func (t txStore) KBs(ctx context.Context, space, user, role string, f governance
 		key = "lower(k.name)"
 	}
 	if strings.HasPrefix(f.Sort, "documents") {
-		key = "(SELECT count(*) FROM knowledge_documents d WHERE d.space_id=k.space_id AND d.kb_id=k.id)"
+		key = "(SELECT count(*) FROM knowledge_documents d WHERE d.space_id=k.space_id AND d.kb_id=k.id AND d.deleted_at IS NULL)"
 	}
 	if f.Sort == "name" || strings.HasSuffix(f.Sort, ":asc") {
 		order, op = "ASC", ">"
@@ -81,7 +85,7 @@ func scanKB(row scanner, withGrant bool) (governance.KnowledgeBase, governance.K
 	var grant governance.KBGrant
 	var tags []byte
 	var key any
-	cols := []any{&kb.ID, &kb.SpaceID, &kb.Name, &kb.Description, &tags, &kb.Status, &kb.Visibility, &kb.Channels.BM25, &kb.Channels.Vector, &kb.Channels.Graph, &kb.Creator.ID, &kb.Creator.DisplayName, &kb.CreatedAt, &kb.UpdatedAt, &kb.PublishedSeq, &kb.PublicationTarget, &kb.VectorProfileHash, &kb.VectorTarget}
+	cols := []any{&kb.ID, &kb.SpaceID, &kb.Name, &kb.Description, &tags, &kb.Status, &kb.Visibility, &kb.Channels.BM25, &kb.Channels.Vector, &kb.Channels.Graph, &kb.Creator.ID, &kb.Creator.DisplayName, &kb.CreatedAt, &kb.UpdatedAt, &kb.PublishedSeq, &kb.PublicationTarget, &kb.VectorProfileHash, &kb.VectorTarget, &kb.Reindexing}
 	if withGrant {
 		cols = append(cols, &grant.ContentAccess, &grant.DownloadOriginal, &key)
 	}
@@ -146,6 +150,34 @@ func (t txStore) Grants(ctx context.Context, space, kb string) ([]governance.KBG
 	return items, rows.Err()
 }
 
+// ListTags 接收已授权的空间/知识库 UUID、可选子串 query 和 limit，读取非删除库内非撤下文档标签；返回计数降序、名称稳定排序的结果。
+func (t txStore) ListTags(ctx context.Context, space, kb, query string, limit int) ([]governance.TagCount, error) {
+	// 1. 以 PostgreSQL 文档标签为权威来源；归档库仍可只读筛选，删除中知识库和已撤下文档不参与统计。
+	rows, err := t.db.WithContext(ctx).Raw(`SELECT tag, count(DISTINCT document_id)::int
+	    FROM (
+        SELECT d.id AS document_id, jsonb_array_elements_text(d.tags) AS tag
+	        FROM knowledge_documents d
+	        JOIN knowledge_bases k ON (k.space_id,k.id)=(d.space_id,d.kb_id)
+        WHERE d.space_id=? AND d.kb_id=? AND k.status<>'deleting' AND d.withdrawn_at IS NULL AND d.deleted_at IS NULL
+	    ) scoped_tags
+	    WHERE (?='' OR strpos(lower(tag),lower(?))>0)
+	    GROUP BY tag ORDER BY count(DISTINCT document_id) DESC,tag LIMIT ?`, space, kb, query, query, limit).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]governance.TagCount, 0)
+	// 2. 扫描受限候选并传播数据库错误；空结果返回非空切片，方便 JSON 序列化为 []。
+	for rows.Next() {
+		var item governance.TagCount
+		if err := rows.Scan(&item.Name, &item.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 // SaveGrant 替换显式授权；两项均取消时删除行，成员移除由复合外键级联清理。
 func (t txStore) SaveGrant(ctx context.Context, space, kb string, g governance.KBGrant) error {
 	db := t.db.WithContext(ctx)
@@ -159,11 +191,18 @@ func (t txStore) SaveGrant(ctx context.Context, space, kb string, g governance.K
 
 // AuditKB 将一次成功变更连同前后值写入治理事务；失败时返回数据库错误。
 func (t txStore) AuditKB(ctx context.Context, actor, space, kb, requestID, action, target string, changes map[string]any) error {
+	return t.AuditKBResult(ctx, actor, space, kb, requestID, action, target, "success", changes)
+}
+
+// AuditKBResult 保存调用结果和关联标识，changes 仅含脱敏元数据。
+func (t txStore) AuditKBResult(ctx context.Context, actor, space, kb, requestID, action, target, result string, changes map[string]any) error {
 	metadata := governance.AuditMetadataFromContext(ctx)
 	body, err := json.Marshal(changes)
 	if err != nil {
 		return err
 	}
-	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(actor_id,actor_ref,actor_type,space_id,kb_id,request_id,action,target_id,resource_type,ip,user_agent,changes)
-	    VALUES(?,?,'user',?,?,?,?,?,?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, actor, space, kb, requestID, action, target, governance.AuditResourceType(action), metadata.IP, metadata.UserAgent, string(body)).Error
+	ref, actorType, actorName := auditActor(metadata, actor)
+	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(actor_id,actor_ref,actor_type,actor_name,space_id,kb_id,request_id,action,target_id,resource_type,result,ip,user_agent,changes)
+	    VALUES(?,?,?,NULLIF(?,''),?,?,?,?,?,?,?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, ref, actorType, actorName, space, kb,
+		requestID, action, target, governance.AuditResourceType(action), result, metadata.IP, metadata.UserAgent, string(body)).Error
 }

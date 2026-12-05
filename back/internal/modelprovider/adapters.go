@@ -5,11 +5,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"math"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
+
+// MaxBatchTextBytes 是模型适配器允许对单批文本发送的 UTF-8 总字节上限。
+const MaxBatchTextBytes = 128 << 10
 
 type embeddings struct{ cfg Config }
 
@@ -213,7 +217,8 @@ type chatChoice struct {
 }
 
 type chatResponse struct {
-	Choices []chatChoice `json:"choices"` // 必须恰好有一个文本答复。
+	Choices []chatChoice    `json:"choices"` // 必须恰好有一个文本答复。
+	Usage   json.RawMessage `json:"usage"`   // 可选的供应商 Token 用量，仅在调用统计中解析。
 }
 
 // Complete 仅提交受信系统指令和作为用户消息的原始文本。
@@ -221,7 +226,8 @@ func (c chatAdapter) Complete(ctx context.Context, instruction, text string) (st
 	if !validText(instruction, 8192) || !validText(text, 64<<10) {
 		return "", ErrInput
 	}
-	return c.complete(ctx, instruction, text)
+	answer, _, err := c.complete(ctx, instruction, text)
+	return answer, err
 }
 
 // ReadPage 将有界 PNG/JPEG 图像内联，不从正文解析远程资源。
@@ -232,30 +238,47 @@ func (v visionAdapter) ReadPage(ctx context.Context, instruction string, page Im
 		return "", ErrInput
 	}
 	uri := "data:" + page.MediaType + ";base64," + base64.StdEncoding.EncodeToString(page.Bytes)
-	return v.chat.complete(ctx, instruction, []contentPart{{Type: "image_url", Image: &imageURL{URL: uri}}})
+	answer, _, err := v.chat.complete(ctx, instruction, []contentPart{{Type: "image_url", Image: &imageURL{URL: uri}}})
+	return answer, err
 }
 
-func (c chatAdapter) complete(ctx context.Context, instruction string, content any) (string, error) {
+func (c chatAdapter) complete(ctx context.Context, instruction string, content any) (string, *TokenUsage, error) {
 	var resp chatResponse
 	req := chatRequest{Model: c.cfg.Model, Messages: []message{{Role: "system", Content: instruction}, {Role: "user", Content: content}}}
 	if err := c.cfg.Endpoint.PostJSON(ctx, ChatOperation, req, &resp); err != nil {
-		return "", safeCallError(err)
+		return "", nil, safeCallError(err)
 	}
+	usage := parseChatUsage(resp.Usage)
 	if len(resp.Choices) != 1 {
-		return "", ErrResponse
+		return "", usage, ErrResponse
 	}
 	choice := resp.Choices[0]
 	if choice.Message.Refusal != "" || (choice.Finish != "" && choice.Finish != "stop") || !validText(choice.Message.Content, 64<<10) {
-		return "", ErrResponse
+		return "", usage, ErrResponse
 	}
-	return choice.Message.Content, nil
+	return choice.Message.Content, usage, nil
+}
+
+func parseChatUsage(raw json.RawMessage) *TokenUsage {
+	var fields struct {
+		Prompt     *int64 `json:"prompt_tokens"`     // 供应商报告的输入 Token 数。
+		Completion *int64 `json:"completion_tokens"` // 供应商报告的输出 Token 数。
+		Total      *int64 `json:"total_tokens"`      // 供应商报告的输入及输出合计。
+	}
+	// 1. 只接受完整且一致的供应商用量，缺失或格式错误保持未知。
+	if json.Unmarshal(raw, &fields) != nil || fields.Prompt == nil || fields.Completion == nil || fields.Total == nil ||
+		*fields.Prompt < 0 || *fields.Completion < 0 || *fields.Total < 0 || *fields.Total > 1_000_000_000 ||
+		*fields.Prompt > *fields.Total || *fields.Total-*fields.Prompt != *fields.Completion {
+		return nil
+	}
+	return &TokenUsage{Input: *fields.Prompt, Output: *fields.Completion}
 }
 
 func validBatch(items []string, limit int) bool {
 	if len(items) < 1 || len(items) > limit {
 		return false
 	}
-	remaining := 128 << 10
+	remaining := MaxBatchTextBytes
 	for _, item := range items {
 		remaining -= len(item)
 		if remaining < 0 || !validText(item, 16<<10) {
