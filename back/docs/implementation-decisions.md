@@ -130,8 +130,8 @@ Go Chunker 保持表格行完整，必要时在续表重复表头，并把 headi
 
 - 后端可选从 `KNOWLEDGE_CREDENTIAL_KEK_CURRENT` 与 `KNOWLEDGE_CREDENTIAL_KEKS_JSON` 同时读取 KEK 密钥环；任一缺失或 JSON/版本/密钥长度非法时，完整性校验失败并拒绝启动。两项均空时仍可按未配置状态启动。
 - 密钥环格式为 JSON 对象，键是 1–64 字节的版本标识，值是标准 Base64 编码的 32 字节随机 KEK；最多 16 个版本、环境配置不超过 16 KiB。当前版本必须存在。KEK 只保存在 Go 进程内存中，启动错误和日志不回显原值。
-- `credentialcrypt.Vault` 使用随机 DEK 加密 API Key，再由版本化 KEK 包装 DEK；AES-256-GCM AAD 绑定 `space_id`、`endpoint_id` 和 `credential_id`，DEK 包装额外绑定 KEK 版本。KEK 轮换通过 `Rewrap` 只重包 DEK，不改写 API Key 密文。进程退出时清零 Vault 持有的 KEK 缓冲区。
-- 平台管理员运行配置只显示密钥环是否已装载，不公开 KEK 版本列表或任何密钥。加载密钥环后启用空间自有凭证管理，外部连接测试使用合成样例并逐能力检查端点版本授权。在发出 HTTPS 请求前重查当前策略及密钥。知识库模型绑定和平台共享凭证单独验收。
+- `credentialcrypt.Vault` 使用随机 DEK 加密 API Key，再由版本化 KEK 包装 DEK；AES-256-GCM AAD 绑定凭证归属范围（具体 `space_id` 或固定 `platform`）、`endpoint_id` 和 `credential_id`，DEK 包装额外绑定 KEK 版本。KEK 轮换通过 `Rewrap` 只重包 DEK，不改写 API Key 密文。进程退出时清零 Vault 持有的 KEK 缓冲区。
+- 平台管理员运行配置只显示密钥环是否已装载，不公开 KEK 版本列表或任何密钥。加载密钥环后启用空间 BYOK 与平台共享凭证管理。空间凭证和知识库模型绑定在发出 HTTPS 请求前重新核验当前端点、空间外发政策、凭证版本及 KEK 密文归属；平台共享凭证只对端点白名单中的空间可见，撤销前通过全局引用视图与绑定事务行锁防止并发穿透。平台管理员可通过固定合成样例测试共享凭证；真实供应商联通性与 Embedding/Rerank 用量审计仍待隔离部署验收。
 - 配置样例只可使用随机测试 KEK。生产 KEK 应从部署密钥管理设施注入 `.env` 或容器 secret；不得提交到仓库。密钥轮换须先让新旧 KEK 同时可解包、将当前版本切至新 KEK、完成数据库密文重包并验证无旧版本记录后，才可移除旧 KEK。
 
 - 每个 Base URL 由平台登记端点控制能力、主机、端口、类别（外网/内网）和允许空间。URL 导入与 BYOK 请求关闭自动重定向，限制协议/端口及 DNS 答案。

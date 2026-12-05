@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"myai-knowledge/internal/credentialcrypt"
@@ -36,7 +37,7 @@ func (s *Service) CreateSpaceModelCredential(ctx context.Context, secret, space,
 		return ModelCredential{}, ErrValidation
 	}
 	draft := StoredModelCredential{ModelCredential: ModelCredential{
-		ID: uuid.NewString(), SpaceID: space, EndpointID: endpointID, Name: name, Status: CredentialActive, Revision: 1,
+		ID: uuid.NewString(), Owner: "space", SpaceID: space, EndpointID: endpointID, Name: name, Status: CredentialActive, Revision: 1,
 	}}
 	return s.saveSpaceModelKey(ctx, secret, requestID, draft, true, input)
 }
@@ -64,6 +65,9 @@ func (s *Service) saveSpaceModelKey(ctx context.Context, secret, requestID strin
 			prior, err := r.ModelCredential(ctx, space, draft.ID, false)
 			if err != nil {
 				return err
+			}
+			if prior.Owner != "space" {
+				return ErrForbidden
 			}
 			if prior.Status == CredentialRevoked {
 				return ErrCredentialInvalid
@@ -138,6 +142,9 @@ func (s *Service) saveSpaceModelKey(ctx context.Context, secret, requestID strin
 				return err
 			}
 		} else {
+			if err := tx.LockModelCredential(ctx, space, draft.ID); err != nil {
+				return err
+			}
 			current, err := tx.ModelCredential(ctx, space, draft.ID, false)
 			if err != nil {
 				return err
@@ -172,9 +179,15 @@ func (s *Service) RevokeSpaceModelCredential(ctx context.Context, secret, space,
 	}
 	err = s.writeSpaceModels(ctx, secret, space, func(tx Tx, actor User) error {
 		// 1. 只在当前空间查找目标。重复撤销复用既有结果。
+		if err := tx.LockModelCredential(ctx, space, id); err != nil {
+			return err
+		}
 		item, err := tx.ModelCredential(ctx, space, id, false)
 		if err != nil {
 			return err
+		}
+		if item.Owner != "space" {
+			return ErrForbidden
 		}
 		if item.Status != CredentialRevoked {
 			if item.BindingsCount > 0 {
@@ -241,8 +254,131 @@ func maskedModelKey(key string) string {
 }
 
 func modelKeyBinding(item StoredModelCredential) credentialcrypt.Binding {
-	return credentialcrypt.Binding{SpaceID: item.SpaceID, EndpointID: item.EndpointID, CredentialID: item.ID}
+	scope := item.SpaceID
+	if item.Owner == "platform_shared" {
+		scope = "platform"
+	}
+	return credentialcrypt.Binding{SpaceID: scope, EndpointID: item.EndpointID, CredentialID: item.ID}
 }
+
+// savePlatformModelCredential 在端点治理事务内创建或轮换平台共享密钥；明文只用于本次加密。
+func savePlatformModelCredential(ctx context.Context, tx Tx, vault interface {
+	Seal(credentialcrypt.Binding, []byte) (credentialcrypt.Envelope, error)
+}, actor User, endpoint ModelEndpoint, key string, _ *CredentialCheck) error {
+	// 1. 校验密钥并读取该端点唯一的平台凭证；空间 BYOK 凭证保持完全独立。
+	if vault == nil || !validModelKey(key) {
+		return ErrValidation
+	}
+	items, err := tx.ModelCredentials(ctx, "platform")
+	if err != nil {
+		return err
+	}
+	var item StoredModelCredential
+	for _, candidate := range items {
+		if candidate.EndpointID == endpoint.ID {
+			item = StoredModelCredential{ModelCredential: candidate}
+			break
+		}
+	}
+	previousRevision := int64(0)
+	if item.ID == "" {
+		item = StoredModelCredential{ModelCredential: ModelCredential{ID: uuid.NewString(), Owner: "platform_shared", SpaceID: "platform",
+			EndpointID: endpoint.ID, Name: "平台共享凭据", Status: CredentialActive, Revision: 1, CreatedBy: actor, CreatedAt: now()}}
+	} else {
+		if err := tx.LockModelCredential(ctx, "platform", item.ID); err != nil {
+			return err
+		}
+		item, err = tx.ModelCredential(ctx, "platform", item.ID, false)
+		if err != nil {
+			return err
+		}
+		previousRevision = item.Revision
+		item.Revision++
+		item.RotatedAt = timePointer(now())
+	}
+	item.Owner, item.SpaceID, item.EndpointID = "platform_shared", "platform", endpoint.ID
+	item.EndpointName, item.EndpointVersion, item.Status = endpoint.Name, endpoint.Version, CredentialActive
+	item.MaskedKey, item.LastVerify = maskedModelKey(key), nil
+	// 2. 密文的 AAD 固定为 platform/endpoint/credential，阻止复制到租户凭证或其他端点。
+	raw := []byte(key)
+	envelope, err := vault.Seal(modelKeyBinding(item), raw)
+	credentialcrypt.Erase(raw)
+	if err != nil {
+		return err
+	}
+	item.Envelope = &envelope
+	if previousRevision == 0 {
+		return tx.InsertModelCredential(ctx, item)
+	}
+	return tx.UpdateModelCredential(ctx, item, previousRevision)
+}
+
+// RevokePlatformModelCredential 删除端点共享密文；仍被任何空间知识库引用时拒绝吊销。
+func (s *Service) RevokePlatformModelCredential(ctx context.Context, secret, endpointID, requestID string) error {
+	if !kbUUID(endpointID) {
+		return ErrNotFound
+	}
+	digest, valid := digestSecret(secret)
+	if !valid {
+		return ErrUnauthenticated
+	}
+	return s.store.InWrite(ctx, func(tx Tx) error {
+		// 1. 在事务内重新确认平台管理员，避免权限变化后继续修改凭证。
+		identity, err := tx.Session(ctx, digest, now())
+		if err != nil {
+			return err
+		}
+		if identity.User.Role != PlatformAdmin {
+			return ErrForbidden
+		}
+		endpoint, err := tx.ModelEndpoint(ctx, endpointID)
+		if err != nil {
+			return err
+		}
+		items, err := tx.ModelCredentials(ctx, "platform")
+		if err != nil {
+			return err
+		}
+		var item StoredModelCredential
+		for _, candidate := range items {
+			if candidate.EndpointID == endpointID {
+				item = StoredModelCredential{ModelCredential: candidate}
+				break
+			}
+		}
+		if item.ID == "" || item.Status == CredentialRevoked {
+			return ErrNotFound
+		}
+		if err := tx.LockModelCredential(ctx, "platform", item.ID); err != nil {
+			return err
+		}
+		item, err = tx.ModelCredential(ctx, "platform", item.ID, false)
+		if err != nil {
+			return err
+		}
+		if item.Status == CredentialRevoked {
+			return ErrNotFound
+		}
+		// 2. 凭证引用可能来自多个空间；无内容权限的库名不会被暴露给平台操作响应。
+		bindings, err := tx.CredentialBindingKBs(ctx, "", item.ID)
+		if err != nil {
+			return err
+		}
+		if len(bindings) > 0 {
+			return ErrCredentialInUse
+		}
+		previous := item.Revision
+		item.Revision++
+		item.Status, item.MaskedKey, item.Envelope = CredentialRevoked, "****", nil
+		if err := tx.UpdateModelCredential(ctx, item, previous); err != nil {
+			return err
+		}
+		return tx.AuditModelEndpoint(ctx, identity.User.ID, endpoint.ID, requestID, "model.endpoint.shared_credential.revoke",
+			map[string]any{"credential_id": item.ID, "revision": item.Revision})
+	})
+}
+
+func timePointer(value time.Time) *time.Time { return &value }
 
 var (
 	ErrModelProbeFailed = errors.New("model_probe_failed")

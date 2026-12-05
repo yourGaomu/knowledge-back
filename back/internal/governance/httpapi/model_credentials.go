@@ -102,7 +102,8 @@ func (h *handler) spaceModelEndpoints(c *gin.Context) {
 	out := make([]spaceEndpointVO, 0, len(items))
 	for _, item := range items {
 		out = append(out, spaceEndpointVO{ID: item.ID, Name: item.Name, Adapter: item.Adapter, Host: item.Host,
-			Category: item.Category, Capabilities: item.Capabilities, Version: item.Version, Status: item.Status})
+			Category: item.Category, Capabilities: item.Capabilities, Version: item.Version, Status: item.Status,
+			Shared: item.SharedCredentialAvailable})
 	}
 	writeJSON(c.Writer, http.StatusOK, out)
 }
@@ -265,7 +266,11 @@ func modelEgressDTO(policy governance.ModelEgressPolicy) modelEgressVO {
 }
 
 func modelCredentialDTO(item governance.ModelCredential) modelCredentialVO {
-	out := modelCredentialVO{ID: item.ID, Owner: "space", EndpointID: item.EndpointID, EndpointName: item.EndpointName,
+	owner := item.Owner
+	if owner == "" {
+		owner = "space"
+	}
+	out := modelCredentialVO{ID: item.ID, Owner: owner, EndpointID: item.EndpointID, EndpointName: item.EndpointName,
 		EndpointVersion: item.EndpointVersion, Name: item.Name, MaskedKey: item.MaskedKey, Status: item.Status,
 		LastVerify: item.LastVerify, CreatedAt: item.CreatedAt.UTC(), RotatedAt: item.RotatedAt, CreatedBy: userDTORef(item.CreatedBy),
 		BindingsCount: item.BindingsCount}

@@ -55,7 +55,7 @@ func (t txStore) SaveKBRerankSettings(ctx context.Context, space, kb string, set
 // CredentialBindingKBs 按当前空间与凭证返回有引用的知识库 UUID，不读取内容。
 func (t txStore) CredentialBindingKBs(ctx context.Context, space, credential string) ([]string, error) {
 	var ids []string
-	err := t.db.WithContext(ctx).Raw(`SELECT kb_id FROM knowledge_model_credential_kb_bindings WHERE space_id=? AND credential_id=? ORDER BY kb_id`,
-		space, credential).Scan(&ids).Error
+	err := t.db.WithContext(ctx).Raw(`SELECT kb_id FROM knowledge_model_credential_kb_bindings
+	    WHERE (?='' OR space_id=?) AND credential_id=? ORDER BY kb_id`, space, space, credential).Scan(&ids).Error
 	return ids, err
 }

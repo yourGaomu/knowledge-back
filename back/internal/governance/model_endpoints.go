@@ -30,20 +30,21 @@ type EndpointSpaceScope struct {
 
 // ModelEndpoint 描述平台审核的供应商端点；不包含 API Key 或凭证密文。
 type ModelEndpoint struct {
-	ID            string             `json:"id"`             // 端点 UUID。
-	Name          string             `json:"name"`           // 平台展示名称，按实例唯一。
-	Adapter       string             `json:"adapter"`        // 已注册的 Provider 适配器标识。
-	BaseURL       string             `json:"base_url"`       // 已审核的 HTTPS Base URL，不含查询参数、用户信息或片段。
-	Host          string             `json:"host"`           // 由 BaseURL 解析出的主机名，供列表展示。
-	Category      string             `json:"category"`       // external 或 internal。
-	Capabilities  []string           `json:"capabilities"`   // adapter 实际实现的能力子集。
-	Version       int                `json:"version"`        // 配置修订号；任一安全相关字段变化均递增。
-	Status        string             `json:"status"`         // active 或 disabled。
-	AllowedSpaces EndpointSpaceScope `json:"allowed_spaces"` // 平台限制的可选空间范围。
-	InternalCIDRs []string           `json:"internal_cidrs"` // internal 端点可达的私有 CIDR；external 必须为空。
-	CreatedBy     User               `json:"created_by"`     // 首次登记的平台管理员摘要。
-	CreatedAt     time.Time          `json:"created_at"`     // 首次登记时间。
-	UpdatedAt     time.Time          `json:"updated_at"`     // 最近一次配置更新时间。
+	ID                        string             `json:"id"`                          // 端点 UUID。
+	Name                      string             `json:"name"`                        // 平台展示名称，按实例唯一。
+	Adapter                   string             `json:"adapter"`                     // 已注册的 Provider 适配器标识。
+	BaseURL                   string             `json:"base_url"`                    // 已审核的 HTTPS Base URL，不含查询参数、用户信息或片段。
+	Host                      string             `json:"host"`                        // 由 BaseURL 解析出的主机名，供列表展示。
+	Category                  string             `json:"category"`                    // external 或 internal。
+	Capabilities              []string           `json:"capabilities"`                // adapter 实际实现的能力子集。
+	Version                   int                `json:"version"`                     // 配置修订号；任一安全相关字段变化均递增。
+	Status                    string             `json:"status"`                      // active 或 disabled。
+	AllowedSpaces             EndpointSpaceScope `json:"allowed_spaces"`              // 平台限制的可选空间范围。
+	InternalCIDRs             []string           `json:"internal_cidrs"`              // internal 端点可达的私有 CIDR；external 必须为空。
+	SharedCredentialAvailable bool               `json:"shared_credential_available"` // 是否存在平台共享凭证；不表示凭证当前可用于已变更的端点版本。
+	CreatedBy                 User               `json:"created_by"`                  // 首次登记的平台管理员摘要。
+	CreatedAt                 time.Time          `json:"created_at"`                  // 首次登记时间。
+	UpdatedAt                 time.Time          `json:"updated_at"`                  // 最近一次配置更新时间。
 }
 
 // ModelEndpointInput 是平台管理员创建端点时的白名单配置。
@@ -57,7 +58,7 @@ type ModelEndpointInput struct {
 	AllowedSpacesMode string   `json:"allowed_spaces_mode"` // 必填：all 或 selected。
 	AllowedSpaceIDs   []string `json:"allowed_space_ids"`   // selected 时必填；all 时必须为空。
 	InternalCIDRs     []string `json:"internal_cidrs"`      // internal 时必填且限私有网段；external 时必须为空。
-	SharedAPIKey      string   `json:"shared_api_key"`      // 当前轮次不支持平台共享凭据；非空请求明确失败，绝不静默丢弃。
+	SharedAPIKey      string   `json:"shared_api_key"`      // 可选的平台共享密钥，仅本次请求接收并以信封加密保存。
 }
 
 // ModelEndpointPatch 描述平台管理员修改端点时允许更新的字段；nil 表示保持原值。
@@ -71,7 +72,7 @@ type ModelEndpointPatch struct {
 	AllowedSpacesMode *string   `json:"allowed_spaces_mode"` // 可选空间可用范围模式。
 	AllowedSpaceIDs   *[]string `json:"allowed_space_ids"`   // 可选允许空间列表。
 	InternalCIDRs     *[]string `json:"internal_cidrs"`      // 可选内网端点私有 CIDR 白名单。
-	SharedAPIKey      *string   `json:"shared_api_key"`      // 当前不支持 API Key 字段修改；非空请求明确失败。
+	SharedAPIKey      *string   `json:"shared_api_key"`      // 可选的新平台共享密钥；空字符串不变更，非空时轮换并绑定新端点版本。
 }
 
 // ModelEndpointReader 定义平台批准的端点目录读取边界。
@@ -121,12 +122,11 @@ func (s *Service) CreateModelEndpoint(ctx context.Context, secret, requestID str
 	if identity.User.Role != PlatformAdmin {
 		return endpoint, ErrForbidden
 	}
-	// 2. 当前尚未实现平台共享 Key 的持久化；拒绝而不是忽略明文 Key 字段。
-	if in.SharedAPIKey != "" {
-		return endpoint, ErrModelCredentialUnavailable
-	}
 	if err := validateModelEndpointInput(&in); err != nil {
 		return endpoint, err
+	}
+	if in.SharedAPIKey != "" && s.credentialVault == nil {
+		return endpoint, ErrModelCredentialUnavailable
 	}
 	endpoint = endpointFromInput(in)
 	endpoint.ID, endpoint.Version = uuid.NewString(), 1
@@ -147,7 +147,15 @@ func (s *Service) CreateModelEndpoint(ctx context.Context, secret, requestID str
 		if err := tx.SaveModelEndpoint(ctx, endpoint, true); err != nil {
 			return err
 		}
-		return tx.AuditModelEndpoint(ctx, currentIdentity.User.ID, endpoint.ID, requestID, "model.endpoint.create", endpointAuditChanges(endpoint))
+		changes := endpointAuditChanges(endpoint)
+		if in.SharedAPIKey != "" {
+			if err := savePlatformModelCredential(ctx, tx, s.credentialVault, currentIdentity.User, endpoint, in.SharedAPIKey, nil); err != nil {
+				return err
+			}
+			endpoint.SharedCredentialAvailable = true
+			changes["shared_credential_configured"] = true
+		}
+		return tx.AuditModelEndpoint(ctx, currentIdentity.User.ID, endpoint.ID, requestID, "model.endpoint.create", changes)
 	})
 	return endpoint, err
 }
@@ -165,11 +173,17 @@ func (s *Service) UpdateModelEndpoint(ctx context.Context, secret, requestID, id
 	if !kbUUID(id) {
 		return result, ErrNotFound
 	}
+	if patch.SharedAPIKey != nil && *patch.SharedAPIKey == "" {
+		patch.SharedAPIKey = nil
+	}
 	if patch.Name == nil && patch.Adapter == nil && patch.BaseURL == nil && patch.Category == nil && patch.Capabilities == nil &&
 		patch.Status == nil && patch.AllowedSpacesMode == nil && patch.AllowedSpaceIDs == nil && patch.InternalCIDRs == nil && patch.SharedAPIKey == nil {
 		return result, ErrValidation
 	}
-	if patch.SharedAPIKey != nil && *patch.SharedAPIKey != "" {
+	if patch.SharedAPIKey != nil && *patch.SharedAPIKey != "" && !validModelKey(*patch.SharedAPIKey) {
+		return result, ErrValidation
+	}
+	if patch.SharedAPIKey != nil && *patch.SharedAPIKey != "" && s.credentialVault == nil {
 		return result, ErrModelCredentialUnavailable
 	}
 	digest, valid := digestSecret(secret)
@@ -190,6 +204,7 @@ func (s *Service) UpdateModelEndpoint(ctx context.Context, secret, requestID, id
 			return err
 		}
 		creator := endpoint.CreatedBy
+		sharedCredentialAvailable := endpoint.SharedCredentialAvailable
 		before := endpointAuditSummary(endpoint)
 		applyModelEndpointPatch(&endpoint, patch)
 		in := modelEndpointInputFrom(endpoint)
@@ -201,10 +216,21 @@ func (s *Service) UpdateModelEndpoint(ctx context.Context, secret, requestID, id
 		}
 		endpoint = endpointFromInput(in)
 		endpoint.ID, endpoint.CreatedBy, endpoint.CreatedAt = id, creator, before.CreatedAt
-		endpoint.Version = before.Version + 1
+		endpoint.SharedCredentialAvailable = sharedCredentialAvailable
+		endpoint.Version = before.Version
+		if patch.Name != nil || patch.Adapter != nil || patch.BaseURL != nil || patch.Category != nil || patch.Capabilities != nil ||
+			patch.Status != nil || patch.AllowedSpacesMode != nil || patch.AllowedSpaceIDs != nil || patch.InternalCIDRs != nil {
+			endpoint.Version++
+		}
 		endpoint.UpdatedAt = now()
 		if err := tx.SaveModelEndpoint(ctx, endpoint, false); err != nil {
 			return err
+		}
+		if patch.SharedAPIKey != nil && *patch.SharedAPIKey != "" {
+			if err := savePlatformModelCredential(ctx, tx, s.credentialVault, identity.User, endpoint, *patch.SharedAPIKey, nil); err != nil {
+				return err
+			}
+			endpoint.SharedCredentialAvailable = true
 		}
 		result = endpoint
 		after := endpointAuditSummary(endpoint)
@@ -216,7 +242,8 @@ func (s *Service) UpdateModelEndpoint(ctx context.Context, secret, requestID, id
 			"adapter_changed":           before.AdapterHash != after.AdapterHash,
 			"capabilities_changed":      before.CapabilitiesHash != after.CapabilitiesHash,
 			"space_scope_changed":       before.SpaceScopeHash != after.SpaceScopeHash,
-			"internal_networks_changed": before.InternalNetworksHash != after.InternalNetworksHash}
+			"internal_networks_changed": before.InternalNetworksHash != after.InternalNetworksHash,
+			"shared_credential_rotated": patch.SharedAPIKey != nil && *patch.SharedAPIKey != ""}
 		return tx.AuditModelEndpoint(ctx, identity.User.ID, endpoint.ID, requestID, "model.endpoint.update", changes)
 	})
 	return result, err
@@ -315,12 +342,13 @@ func applyModelEndpointPatch(endpoint *ModelEndpoint, patch ModelEndpointPatch) 
 }
 
 func validateModelEndpointInput(in *ModelEndpointInput) error {
-	// 1. 检查必填字段及枚举，空密钥字段才允许通过本版目录接口。
+	// 1. 检查必填字段、枚举及可选共享密钥长度。
 	in.Name = strings.TrimSpace(in.Name)
 	in.BaseURL = strings.TrimSpace(in.BaseURL)
 	if !validText(in.Name, 80) || !utf8.ValidString(in.Name) || in.Adapter == "" || len(in.BaseURL) > 2048 ||
 		(in.Category != ModelEndpointExternal && in.Category != ModelEndpointInternal) ||
-		(in.Status != ModelEndpointActive && in.Status != ModelEndpointDisabled) || in.SharedAPIKey != "" {
+		(in.Status != ModelEndpointActive && in.Status != ModelEndpointDisabled) ||
+		(in.SharedAPIKey != "" && !validModelKey(in.SharedAPIKey)) {
 		return ErrValidation
 	}
 	if in.Capabilities == nil {

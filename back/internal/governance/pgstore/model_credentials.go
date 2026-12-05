@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"gorm.io/gorm"
 	"myai-knowledge/internal/credentialcrypt"
 	"myai-knowledge/internal/governance"
 )
@@ -38,16 +39,33 @@ func (t txStore) SaveModelEgressPolicy(ctx context.Context, space string, policy
 		space, policy.ExternalEnabled, string(grants), policy.Version, policy.UpdatedBy.ID, policy.UpdatedAt).Error
 }
 
-const modelCredentialColumns = `c.id,c.space_id,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,
+const spaceCredentialColumns = `c.id,c.space_id,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,'space'::text,
 	c.last_verify,u.id,u.display_name,c.created_at,c.rotated_at,
 	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE b.space_id=c.space_id AND b.credential_id=c.id)`
-const modelCredentialJoin = ` FROM knowledge_model_credentials c
+const spaceCredentialJoin = ` FROM knowledge_model_credentials c
+	JOIN knowledge_model_endpoints e ON e.id=c.endpoint_id JOIN knowledge_accounts u ON u.id=c.created_by`
+const sharedCredentialColumns = `c.id,'platform'::text,c.endpoint_id,e.name,c.endpoint_version,c.revision,c.name,c.masked_key,c.status,'platform_shared'::text,
+	c.last_verify,u.id,u.display_name,c.created_at,c.rotated_at,
+	(SELECT count(*) FROM knowledge_model_credential_kb_bindings b WHERE (?='' OR b.space_id=?) AND b.credential_id=c.id)`
+const sharedCredentialJoin = ` FROM knowledge_platform_model_credentials c
 	JOIN knowledge_model_endpoints e ON e.id=c.endpoint_id JOIN knowledge_accounts u ON u.id=c.created_by`
 
 // ModelCredentials 按空间列出管理元数据，查询不读取密文列。
 func (t txStore) ModelCredentials(ctx context.Context, space string) ([]governance.ModelCredential, error) {
-	rows, err := t.db.WithContext(ctx).Raw(`SELECT `+modelCredentialColumns+modelCredentialJoin+
-		` WHERE c.space_id=? ORDER BY (c.status='revoked'),c.created_at DESC,c.id LIMIT 300`, space).Rows()
+	var query string
+	var args []any
+	if space == "platform" {
+		query, args = `SELECT `+sharedCredentialColumns+sharedCredentialJoin+` ORDER BY (c.status='revoked'),c.created_at DESC,c.id`, []any{"", ""}
+	} else {
+		query = `SELECT * FROM (
+			SELECT ` + spaceCredentialColumns + spaceCredentialJoin + ` WHERE c.space_id=?
+			UNION ALL
+			SELECT ` + sharedCredentialColumns + sharedCredentialJoin + ` WHERE e.allowed_spaces_mode='all' OR
+				(e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?))
+		) credentials ORDER BY (status='revoked'),created_at DESC,id LIMIT 300`
+		args = []any{space, space, space, space}
+	}
+	rows, err := t.db.WithContext(ctx).Raw(query, args...).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -70,20 +88,57 @@ func (t txStore) ActiveModelCredentialCount(ctx context.Context, space string) (
 	return count, err
 }
 
+// LockModelCredential 仅允许写事务调用；绑定与撤销/轮换先锁定同一凭证行再检查引用。
+func (t txStore) LockModelCredential(ctx context.Context, space, id string) error {
+	var found string
+	if space == "platform" {
+		err := t.db.WithContext(ctx).Raw(`SELECT id::text FROM knowledge_platform_model_credentials WHERE id=? FOR UPDATE`, id).Row().Scan(&found)
+		return notFound(err)
+	}
+	err := t.db.WithContext(ctx).Raw(`SELECT id::text FROM knowledge_model_credentials WHERE space_id=? AND id=? FOR UPDATE`, space, id).Row().Scan(&found)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	err = t.db.WithContext(ctx).Raw(`SELECT c.id::text FROM knowledge_platform_model_credentials c
+	    JOIN knowledge_model_endpoints e ON e.id=c.endpoint_id WHERE c.id=? AND
+	    (e.allowed_spaces_mode='all' OR (e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?))) FOR UPDATE OF c`, id, space).
+		Row().Scan(&found)
+	return notFound(err)
+}
+
 // ModelCredential 根据空间和凭证 UUID 读取记录。仅当前调用需要解包时选择密文列。
 func (t txStore) ModelCredential(ctx context.Context, space, id string, withEnvelope bool) (governance.StoredModelCredential, error) {
-	columns := modelCredentialColumns
+	columns := spaceCredentialColumns
 	if withEnvelope {
 		columns += ",c.envelope"
 	}
-	return scanModelCredential(t.db.WithContext(ctx).Raw(`SELECT `+columns+modelCredentialJoin+
-		` WHERE c.space_id=? AND c.id=?`, space, id).Row(), withEnvelope)
+	if space != "platform" {
+		item, err := scanModelCredential(t.db.WithContext(ctx).Raw(`SELECT `+columns+spaceCredentialJoin+
+			` WHERE c.space_id=? AND c.id=?`, space, id).Row(), withEnvelope)
+		if err == nil || !errors.Is(err, governance.ErrNotFound) {
+			return item, err
+		}
+	}
+	columns = sharedCredentialColumns
+	if withEnvelope {
+		columns += ",c.envelope"
+	}
+	query := `SELECT ` + columns + sharedCredentialJoin + ` WHERE c.id=?`
+	args := []any{"", "", id}
+	if space != "platform" {
+		query += ` AND (e.allowed_spaces_mode='all' OR (e.allowed_spaces_mode='selected' AND jsonb_exists(e.allowed_space_ids, ?)))`
+		args = append(args, space)
+	}
+	return scanModelCredential(t.db.WithContext(ctx).Raw(query, args...).Row(), withEnvelope)
 }
 
 func scanModelCredential(row scanner, withEnvelope bool) (item governance.StoredModelCredential, err error) {
 	var lastVerify, envelope []byte
 	fields := []any{&item.ID, &item.SpaceID, &item.EndpointID, &item.EndpointName, &item.EndpointVersion, &item.Revision,
-		&item.Name, &item.MaskedKey, &item.Status, &lastVerify, &item.CreatedBy.ID, &item.CreatedBy.DisplayName, &item.CreatedAt, &item.RotatedAt, &item.BindingsCount}
+		&item.Name, &item.MaskedKey, &item.Status, &item.Owner, &lastVerify, &item.CreatedBy.ID, &item.CreatedBy.DisplayName, &item.CreatedAt, &item.RotatedAt, &item.BindingsCount}
 	if withEnvelope {
 		fields = append(fields, &envelope)
 	}
@@ -109,6 +164,12 @@ func (t txStore) InsertModelCredential(ctx context.Context, item governance.Stor
 	if err != nil {
 		return err
 	}
+	if item.Owner == "platform_shared" {
+		return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_platform_model_credentials
+		    (id,endpoint_id,endpoint_version,revision,name,masked_key,envelope,status,last_verify,created_by,created_at)
+		    VALUES(?,?,?,?,?,?,?::jsonb,?,?::jsonb,?,?)`, item.ID, item.EndpointID, item.EndpointVersion, item.Revision,
+			item.Name, item.MaskedKey, envelope, item.Status, result, item.CreatedBy.ID, item.CreatedAt).Error
+	}
 	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_model_credentials
 	    (id,space_id,endpoint_id,endpoint_version,revision,name,masked_key,envelope,status,last_verify,created_by,created_at)
 	    VALUES(?,?,?,?,?,?,?,?::jsonb,?,?::jsonb,?,?)`, item.ID, item.SpaceID, item.EndpointID, item.EndpointVersion, item.Revision,
@@ -121,9 +182,16 @@ func (t txStore) UpdateModelCredential(ctx context.Context, item governance.Stor
 	if err != nil {
 		return err
 	}
-	result := t.db.WithContext(ctx).Exec(`UPDATE knowledge_model_credentials SET endpoint_version=?,revision=?,masked_key=?,envelope=?::jsonb,
-	    status=?,last_verify=?::jsonb,rotated_at=? WHERE space_id=? AND id=? AND revision=?`, item.EndpointVersion,
-		item.Revision, item.MaskedKey, envelope, item.Status, verification, item.RotatedAt, item.SpaceID, item.ID, expectedRevision)
+	var result *gorm.DB
+	if item.Owner == "platform_shared" {
+		result = t.db.WithContext(ctx).Exec(`UPDATE knowledge_platform_model_credentials SET endpoint_version=?,revision=?,masked_key=?,envelope=?::jsonb,
+		    status=?,last_verify=?::jsonb,rotated_at=? WHERE id=? AND revision=?`, item.EndpointVersion,
+			item.Revision, item.MaskedKey, envelope, item.Status, verification, item.RotatedAt, item.ID, expectedRevision)
+	} else {
+		result = t.db.WithContext(ctx).Exec(`UPDATE knowledge_model_credentials SET endpoint_version=?,revision=?,masked_key=?,envelope=?::jsonb,
+		    status=?,last_verify=?::jsonb,rotated_at=? WHERE space_id=? AND id=? AND revision=?`, item.EndpointVersion,
+			item.Revision, item.MaskedKey, envelope, item.Status, verification, item.RotatedAt, item.SpaceID, item.ID, expectedRevision)
+	}
 	if result.Error != nil {
 		return result.Error
 	}

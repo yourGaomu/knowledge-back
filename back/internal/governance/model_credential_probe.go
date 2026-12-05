@@ -2,19 +2,17 @@ package governance
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"myai-knowledge/internal/credentialcrypt"
-	"myai-knowledge/internal/modelprovider"
 	"myai-knowledge/internal/modelruntime"
 )
 
 // credentialProbe 是从 PostgreSQL 及本次写入请求解析的单次合成探测快照。
 type credentialProbe struct {
 	credential       StoredModelCredential // 授权范围、凭证版本和密文。
+	scopeSpace       string                // 实际执行外发的空间；平台共享密钥仍按租户策略逐空间核权。
 	endpoint         ModelEndpoint         // 当前已批准的端点配置。
 	expectedRevision int64                 // 本次验证所要求的存储修订，0 表示尚未创建。
 	policyVersion    int64                 // 必须保持不变的空间策略版本。
@@ -36,6 +34,9 @@ func (s *Service) VerifySpaceModelCredential(ctx context.Context, secret, space,
 		if err != nil {
 			return err
 		}
+		if item.Owner != "space" {
+			return ErrForbidden
+		}
 		if item.Status == CredentialRevoked || item.Envelope == nil {
 			return ErrCredentialInvalid
 		}
@@ -43,7 +44,7 @@ func (s *Service) VerifySpaceModelCredential(ctx context.Context, secret, space,
 		if err != nil {
 			return err
 		}
-		probe = credentialProbe{credential: item, endpoint: endpoint, expectedRevision: item.Revision}
+		probe = credentialProbe{credential: item, scopeSpace: space, endpoint: endpoint, expectedRevision: item.Revision}
 		return nil
 	})
 	if err != nil {
@@ -93,13 +94,13 @@ func (s *Service) prepareCredentialProbe(ctx context.Context, secret string, pro
 	if len(modelID) > 200 || strings.ContainsAny(modelID, "\t\r\n") {
 		return probe, ErrValidation
 	}
-	err := s.readSpaceModels(ctx, secret, probe.credential.SpaceID, func(r KBReader, _ User) error {
+	err := s.readSpaceModels(ctx, secret, probe.scopeSpace, func(r KBReader, _ User) error {
 		// 1. 选择已获授权的能力；请求指定能力时禁止自动选择另一能力。
 		endpoint, err := currentProbeEndpoint(ctx, r, probe)
 		if err != nil {
 			return err
 		}
-		policy, err := r.ModelEgressPolicy(ctx, probe.credential.SpaceID)
+		policy, err := r.ModelEgressPolicy(ctx, probe.scopeSpace)
 		if err != nil {
 			return err
 		}
@@ -122,7 +123,7 @@ func (s *Service) prepareCredentialProbe(ctx context.Context, secret string, pro
 }
 
 func currentProbeEndpoint(ctx context.Context, r KBReader, probe credentialProbe) (ModelEndpoint, error) {
-	endpoint, err := spaceModelEndpoint(ctx, r, probe.credential.SpaceID, probe.endpoint.ID)
+	endpoint, err := spaceModelEndpoint(ctx, r, probe.scopeSpace, probe.endpoint.ID)
 	if err != nil {
 		return ModelEndpoint{}, err
 	}
@@ -133,7 +134,7 @@ func currentProbeEndpoint(ctx context.Context, r KBReader, probe credentialProbe
 }
 
 func verifyCurrentProbePolicy(ctx context.Context, r KBReader, probe credentialProbe, endpoint ModelEndpoint) error {
-	policy, err := r.ModelEgressPolicy(ctx, probe.credential.SpaceID)
+	policy, err := r.ModelEgressPolicy(ctx, probe.scopeSpace)
 	if err != nil {
 		return err
 	}
@@ -154,12 +155,15 @@ type credentialProbeContextKey struct{}
 
 // Authorize 只为当前合成验证的端点、凭证和用途提供 Key。入参来自模型运行时。
 func (credentialProbeGate) Authorize(ctx context.Context, binding modelruntime.Binding, capability modelruntime.Capability) (key string, err error) {
+	if _, ok := ctx.Value(platformCredentialProbeKey{}).(platformCredentialProbeGate); ok {
+		return (platformCredentialProbeGate{}).Authorize(ctx, binding, capability)
+	}
 	gate, ok := ctx.Value(credentialProbeContextKey{}).(credentialProbeGate)
 	if !ok {
 		return "", ErrEgressNotAuthorized
 	}
 	probe := gate.probe
-	if binding.SpaceID != probe.credential.SpaceID || binding.EndpointID != probe.endpoint.ID ||
+	if binding.SpaceID != probe.scopeSpace || binding.EndpointID != probe.endpoint.ID ||
 		binding.Version != probe.endpoint.Version || binding.CredentialID != probe.credential.ID || string(capability) != probe.capability {
 		return "", ErrEgressNotAuthorized
 	}
@@ -208,29 +212,17 @@ func (s *Service) runCredentialProbe(ctx context.Context, secret string, probe c
 	start := now()
 	nets, err := validateEndpointNetworks(probe.endpoint.Category, slices.Clone(probe.endpoint.InternalCIDRs))
 	if err == nil {
-		binding := modelruntime.Binding{SpaceID: probe.credential.SpaceID, EndpointID: probe.endpoint.ID,
+		binding := modelruntime.Binding{SpaceID: probe.scopeSpace, EndpointID: probe.endpoint.ID,
 			Version: probe.endpoint.Version, CredentialID: probe.credential.ID, Adapter: probe.endpoint.Adapter,
 			BaseURL: probe.endpoint.BaseURL, InternalNets: nets, Model: probe.modelID}
 		call := context.WithValue(ctx, credentialProbeContextKey{}, credentialProbeGate{service: s, secret: secret, probe: probe})
 		err = s.probeRuntime.ProbeCredential(call, binding, modelruntime.Capability(probe.capability))
 	}
-	result := CredentialCheck{OK: err == nil, LatencyMS: time.Since(start).Milliseconds(), CheckedAt: now(), Message: "合成连接验证成功"}
-	switch {
-	case err == nil:
-	case errors.Is(err, modelprovider.ErrCredentialRejected):
-		result.Code, result.Message = ErrCredentialInvalid.Error(), "供应商拒绝了凭证"
-	case errors.Is(err, modelprovider.ErrDenied):
-		result.Code, result.Message = ErrEgressNotAuthorized.Error(), "外发权限或目的地址未获批准"
-	case errors.Is(err, modelprovider.ErrLimited):
-		result.Code, result.Message = ErrModelProbeBusy.Error(), "模型端点暂时限流"
-	default:
-		result.Code, result.Message = ErrModelProbeFailed.Error(), "模型连接验证失败，请检查端点与测试模型"
-	}
-	return result
+	return credentialProbeResult(start, err)
 }
 
 func (s *Service) auditCredentialProbe(ctx context.Context, secret, requestID string, probe credentialProbe, result CredentialCheck) error {
-	return s.writeSpaceModels(ctx, secret, probe.credential.SpaceID, func(tx Tx, actor User) error {
+	return s.writeSpaceModels(ctx, secret, probe.scopeSpace, func(tx Tx, actor User) error {
 		return recordCredentialProbe(ctx, tx, actor, requestID, probe, result)
 	})
 }
@@ -243,7 +235,7 @@ func recordCredentialProbe(ctx context.Context, tx Tx, actor User, requestID str
 			status = "denied"
 		}
 	}
-	return tx.AuditSpaceModel(ctx, actor.ID, probe.credential.SpaceID, requestID, "model.credential.verify", probe.credential.ID,
+	return tx.AuditSpaceModel(ctx, actor.ID, probe.scopeSpace, requestID, "model.credential.verify", probe.credential.ID,
 		status, map[string]any{"endpoint_id": probe.endpoint.ID, "endpoint_version": probe.endpoint.Version,
 			"capability": probe.capability, "latency_ms": result.LatencyMS, "code": result.Code})
 }

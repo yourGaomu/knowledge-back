@@ -51,6 +51,7 @@ type CredentialCheck struct {
 // ModelCredential 描述空间拥有的单个模型凭证的管理视图。
 type ModelCredential struct {
 	ID              string           // 凭证 UUID。
+	Owner           string           // space 或 platform_shared，决定密钥归属和审计边界。
 	SpaceID         string           // 所属空间 UUID，不从浏览器请求体接收。
 	EndpointID      string           // 批准的模型端点 UUID。
 	EndpointName    string           // 当前端点展示名称。
@@ -93,6 +94,8 @@ type SpaceModelReader interface {
 
 // SpaceModelWriter 只在治理写事务内实现状态变更。
 type SpaceModelWriter interface {
+	// LockModelCredential 在知识库绑定或凭证变更事务内串行化同一凭证，避免吊销与新绑定并发穿透。
+	LockModelCredential(ctx context.Context, space, id string) error
 	// SaveModelEgressPolicy 保存一个空间的完整策略新版本。
 	SaveModelEgressPolicy(ctx context.Context, space string, policy ModelEgressPolicy) error
 	// InsertModelCredential 新建一条当前空间的加密凭证。

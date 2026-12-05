@@ -11,7 +11,8 @@ import (
 	"myai-knowledge/internal/governance"
 )
 
-const modelEndpointColumns = `id,name,adapter,base_url,host,category,capabilities,status,allowed_spaces_mode,allowed_space_ids,internal_cidrs,version,created_by,created_at,updated_at`
+const modelEndpointColumns = `e.id,e.name,e.adapter,e.base_url,e.host,e.category,e.capabilities,e.status,e.allowed_spaces_mode,e.allowed_space_ids,e.internal_cidrs,
+	e.version,e.created_by,e.created_at,e.updated_at,EXISTS(SELECT 1 FROM knowledge_platform_model_credentials c WHERE c.endpoint_id=e.id AND c.status<>'revoked')`
 
 // ModelEndpoints 读取平台审核的模型端点列表，按 UUID 排序且不包含任何凭证。
 func (s Store) ModelEndpoints(ctx context.Context) ([]governance.ModelEndpoint, error) {
@@ -20,7 +21,7 @@ func (s Store) ModelEndpoints(ctx context.Context) ([]governance.ModelEndpoint, 
 
 // ModelEndpoints 在当前存储快照读取端点目录，供事务接口和只读目录共用。
 func (t txStore) ModelEndpoints(ctx context.Context) ([]governance.ModelEndpoint, error) {
-	rows, err := t.db.WithContext(ctx).Raw(`SELECT ` + modelEndpointColumns + ` FROM knowledge_model_endpoints ORDER BY id`).Rows()
+	rows, err := t.db.WithContext(ctx).Raw(`SELECT ` + modelEndpointColumns + ` FROM knowledge_model_endpoints e ORDER BY e.id`).Rows()
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +44,7 @@ func (s Store) ModelEndpoint(ctx context.Context, id string) (governance.ModelEn
 
 // ModelEndpoint 在写事务中按 UUID 读取端点配置，供平台管理员变更用例复核当前版本。
 func (t txStore) ModelEndpoint(ctx context.Context, id string) (governance.ModelEndpoint, error) {
-	row := t.db.WithContext(ctx).Raw(`SELECT `+modelEndpointColumns+` FROM knowledge_model_endpoints WHERE id=?`, id).Row()
+	row := t.db.WithContext(ctx).Raw(`SELECT `+modelEndpointColumns+` FROM knowledge_model_endpoints e WHERE e.id=?`, id).Row()
 	endpoint, err := scanModelEndpoint(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return governance.ModelEndpoint{}, governance.ErrNotFound
@@ -57,7 +58,7 @@ func scanModelEndpoint(row scanner) (governance.ModelEndpoint, error) {
 	var capabilities, spaces, cidrs []byte
 	err := row.Scan(&endpoint.ID, &endpoint.Name, &endpoint.Adapter, &endpoint.BaseURL, &endpoint.Host,
 		&endpoint.Category, &capabilities, &endpoint.Status, &endpoint.AllowedSpaces.Mode, &spaces, &cidrs,
-		&endpoint.Version, &endpoint.CreatedBy.ID, &endpoint.CreatedAt, &endpoint.UpdatedAt)
+		&endpoint.Version, &endpoint.CreatedBy.ID, &endpoint.CreatedAt, &endpoint.UpdatedAt, &endpoint.SharedCredentialAvailable)
 	if err != nil {
 		return governance.ModelEndpoint{}, err
 	}

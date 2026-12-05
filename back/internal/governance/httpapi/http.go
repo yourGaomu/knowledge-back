@@ -566,6 +566,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, governance.ErrCredentialInUse) {
+		writeJSON(w, http.StatusConflict, errorBody{Error: apiError{Code: governance.ErrCredentialInUse.Error(),
+			Message: "凭证仍被知识库使用，请先解除绑定", RequestID: requestID(r)}})
+		return
+	}
 	var inUse governance.CredentialInUseError
 	if errors.As(err, &inUse) {
 		writeJSON(w, http.StatusConflict, errorBody{Error: apiError{Code: governance.ErrCredentialInUse.Error(),
@@ -634,7 +639,7 @@ var publicErrors = []struct {
 	{governance.ErrMetadataSchemaStale, 409, "元数据字段定义已被其他管理员修改，请刷新后重试"},
 	{governance.ErrDocumentMetadataStale, 409, "文档元数据已被其他成员修改，请刷新后重试"},
 	{governance.ErrModelEndpointName, 409, "平台已存在同名模型端点"},
-	{governance.ErrModelCredentialUnavailable, 501, "平台共享凭证管理尚未接通；请暂不提交共享 API Key"},
+	{governance.ErrModelCredentialUnavailable, 503, "模型凭证加密能力未配置，当前无法安全保存或使用模型密钥"},
 	{governance.ErrEgressNotAuthorized, 403, "请先为当前端点版本和所需用途配置外发授权"},
 	{governance.ErrEndpointNotApproved, 404, "目标模型端点未向此空间开放"},
 	{governance.ErrCredentialInvalid, 422, "模型凭证无效或已吊销"},

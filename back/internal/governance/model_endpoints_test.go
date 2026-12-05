@@ -2,9 +2,11 @@ package governance
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"myai-knowledge/internal/credentialcrypt"
 )
 
 func TestValidateModelEndpointInputAllowsApprovedPublicAndPrivateProfiles(t *testing.T) {
@@ -23,6 +25,27 @@ func TestValidateModelEndpointInputAllowsApprovedPublicAndPrivateProfiles(t *tes
 	}
 	if private.Capabilities[0] != "chat" || private.InternalCIDRs[0] != "10.40.0.0/16" {
 		t.Fatalf("端点集合字段未规范化：capabilities=%v cidrs=%v", private.Capabilities, private.InternalCIDRs)
+	}
+}
+
+func TestValidateModelEndpointInputAcceptsOnlyBoundedSharedKeys(t *testing.T) {
+	valid := ModelEndpointInput{Name: "共享端点", Adapter: "openai_embeddings", BaseURL: "https://api.example.test/v1",
+		Category: ModelEndpointExternal, Capabilities: []string{"embedding"}, Status: ModelEndpointActive,
+		AllowedSpacesMode: "all", AllowedSpaceIDs: []string{}, InternalCIDRs: []string{}, SharedAPIKey: "synthetic-shared-key"}
+	if err := validateModelEndpointInput(&valid); err != nil {
+		t.Fatalf("有效平台共享密钥被拒绝：%v", err)
+	}
+	valid.SharedAPIKey = strings.Repeat("a", credentialcrypt.MaxSecretBytes+1)
+	if err := validateModelEndpointInput(&valid); !errors.Is(err, ErrValidation) {
+		t.Fatalf("超长平台共享密钥未被拒绝：%v", err)
+	}
+}
+
+func TestModelKeyBindingSeparatesSpaceAndPlatformOwnership(t *testing.T) {
+	space := StoredModelCredential{ModelCredential: ModelCredential{Owner: "space", SpaceID: "space-a", EndpointID: "endpoint-a", ID: "key-a"}}
+	shared := StoredModelCredential{ModelCredential: ModelCredential{Owner: "platform_shared", SpaceID: "platform", EndpointID: "endpoint-a", ID: "key-a"}}
+	if modelKeyBinding(space).SpaceID != "space-a" || modelKeyBinding(shared).SpaceID != "platform" {
+		t.Fatal("空间自有与平台共享凭证必须使用不同的信封加密上下文")
 	}
 }
 

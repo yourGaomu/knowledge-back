@@ -100,6 +100,9 @@ func (s *Service) UpdateKBRerankSettings(ctx context.Context, secret, space, kb,
 			if !validKBModelBinding(binding) {
 				return ErrValidation
 			}
+			if err := tx.LockModelCredential(ctx, space, binding.CredentialID); err != nil {
+				return err
+			}
 			if input.Enabled || prior.Binding == nil || *prior.Binding != binding {
 				if _, _, err := resolveKBModel(ctx, tx, space, binding, "rerank", input.Enabled, false); err != nil {
 					return err
