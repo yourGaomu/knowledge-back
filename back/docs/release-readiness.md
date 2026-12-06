@@ -29,7 +29,7 @@
 - [x] 完成个人显示名称和在线改密接口；密码改动保留当前会话、撤销其他设备会话并记录脱敏审计。密码找回/重置仅在正式邮件投递安全接通后启用。
 - [x] 实现个人管理 API Token 的创建/列表/撤销、仅摘要存储和 Bearer REST 鉴权。在隔离 PostgreSQL 验收身份权限复核、MCP 凭证隔离、审计区分及账号停用级联撤销。
 - [x] 实现空间与平台审计查询、稳定动作字典、必要查询字段及绑定筛选条件的游标；仅返回 PostgreSQL 已持久化事件。已新增已认证 REST 请求的集中失败/拒绝审计：只记方法、路由模板、HTTP 状态和核验后的空间/知识库范围，不读取请求体；匿名无效凭证不伪造账号主体。
-- [ ] 在隔离 PostgreSQL/CI 实际运行 REST 拒绝审计集成测试，确认成功响应不产生失败事件、拒绝事件能按知识库筛选，且用户输入和邮箱不进入审计详情。
+- [x] 在隔离 PostgreSQL/CI 实际运行 REST 拒绝审计集成测试，确认成功响应不产生失败事件、拒绝事件能按知识库筛选，且用户输入和邮箱不进入审计详情。2026-12-06 GitHub Actions 后端测试 Job 注入隔离 PostgreSQL DSN 并通过。
 - [x] 完成健康状态 API，检查已装配的 PostgreSQL、Redis/Asynq、对象存储、OpenSearch 和常驻解析器；对未装配的 Neo4j/重型解析返回未知，对连接失败和健康状态作区分。
 - [x] Neo4j 投影已接入健康探针，独立 Asynq 队列纳入积压诊断。
 - [x] 接通 OpenSandbox 重型解析后台健康探针：进程启动后立即运行合成 Markdown 往返，随后每 5 分钟执行一次；单次最长 45 秒。管理健康请求只读取脱敏缓存状态，不会同步创建沙盒；首轮未完成前显示 unknown，失败只记录固定事件与脱敏错误类型。
@@ -96,14 +96,16 @@
 - [ ] 前后端 API 契约逐项一致，`real` 模式中只展示真实可用功能。
 - [ ] 运行 `go test ./...`、`go vet ./...`、Python 测试、前端 lint/typecheck/test/build、Compose 校验及镜像启动冒烟。
 - [x] GitHub Actions 已配置临时 PostgreSQL、Redis 和 OpenSearch 2.19.3 服务，并向测试注入隔离 DSN，使审计/MCP/发布及 BM25/k-NN live 集成测试进入镜像发布前的测试门禁。
-- [x] Neo4j 5.26.22 Community、HTTP Query API 就绪检查及 PostgreSQL/Redis/OpenSearch live 服务已进入后端发布工作流。2026-12-05 对 `b97ca91d738592c8f9ed37a238c57b6e18779ec4` 的 GitHub Actions 运行 `47556372586` 中，后端测试、API 镜像和 Parser 镜像三个 Job 均为 success；该运行不包含本轮尚未推送的 Embedding 用量及 REST 失败审计修改。
-- [ ] 本轮代码推送后复核 GitHub Actions 实际运行成功，确认新增 REST 拒绝及用量审计 PostgreSQL 集成测试确实在 workflow DSN 下执行（不得 skipped）。另需补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、Embedding Provider 真请求及对象存储分片上传联调。不以 Mock 代替未覆盖的关键安全验收。
+- [x] Neo4j 5.26.22 Community、HTTP Query API 就绪检查及 PostgreSQL/Redis/OpenSearch live 服务已进入后端发布工作流。2026-12-05 对 `b97ca91d738592c8f9ed37a238c57b6e18779ec4` 的 GitHub Actions 运行 `47556372586` 中，后端测试、API 镜像和 Parser 镜像三个 Job 均为 success。
+- [x] 2026-12-06 推送 `5602008185b4dec6bf72e5ade6210f7face6af4b` 后，GitHub Actions 运行 `47619949413` 的后端测试、API 镜像和 Parser 镜像 Job 均为 success。测试 Job 配置隔离 PostgreSQL DSN 并运行 `go test ./...`，因此新增 REST 拒绝及 Embedding 用量 PostgreSQL 集成测试未因缺少 DSN 跳过；成功构建并发布本提交的后端 API 与 Parser 镜像。此结果不覆盖隔离 OpenSandbox live 执行/出站、服务器动态端口公网隔离、真实 Embedding Provider 请求及对象存储分片上传联调。
+- [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及对象存储分片上传联调。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
-- [ ] GitHub Actions 成功生成并发布后端 GHCR 镜像；前端独立构建产物发布到现有 Nginx 静态目录。
+- [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
+- [ ] 前端独立构建产物发布到现有 Nginx 静态目录；GA 验收后再执行服务器部署、迁移、健康检查、反向代理、TLS、回滚版本和数据备份核查。
 - [ ] 服务器只部署已验收的版本；迁移、健康检查、反向代理、TLS、回滚版本和数据备份均通过核查。
 
 ## 部署边界
 
 - 前端和后端继续保持独立目录/仓库边界；后端源码、迁移、部署和文档放在 `back/`，GitHub 要求的仓库级工作流文件例外；不得把 `front/` 嵌套仓库内容暂存进后端提交或覆盖前端。
 - 服务器现有 Nginx、TLS 证书和其他项目容器保持原状；最终部署只按确认后的变更范围更新 knowledge 前端和后端服务。
-- 未完成 GA 门槛前不推送新生产镜像、不替换线上服务，也不以回退能力开关的方式宣称完整上线。
+- GitHub Actions 在 `main` 推送时会发布 CI 镜像到 GHCR；CI 成功不等于 GA。未完成 GA 门槛前不得替换线上服务，也不以回退能力开关的方式宣称完整上线。
