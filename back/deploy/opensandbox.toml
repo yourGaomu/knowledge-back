@@ -16,13 +16,13 @@ level = "INFO"
 
 [runtime]
 type = "docker"
-# 与 OpenSandbox Server release-1.1.0 配套，并按官方发布清单固定镜像摘要。
-execd_image = "docker.io/opensandbox/execd:release-1.1.0@sha256:e11fdd6fa641329a1fe5298e71c8dd2afca742674fe48bc855b2ff6715512829"
+# 与 OpenSandbox Server release-1.2.1 配套，并按官方发布清单固定镜像摘要。
+execd_image = "docker.io/opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23"
 
 [egress]
 # 只有请求携带 NetworkPolicy 时才启动的出站策略旁路容器；解析沙盒统一使用默认拒绝策略。
 # 使用与 Server 同一发行版的 egress 镜像，并按官方发布清单固定摘要。
-image = "docker.io/opensandbox/egress:release-1.1.0@sha256:56429c89b7175c2a24af62ca93a99776f03ea67a0beb74d63c8ddb34ff16fd97"
+image = "docker.io/opensandbox/egress:release-1.2.1@sha256:84b98d3b5989a87389c977f6433f8cd3c7998d03aa15aaae41ebcb15b7eb8000"
 # dns+nft 同时执行域名策略和 nftables IP 过滤，避免仅依赖 DNS 时通过直连 IP 绕过策略。
 mode = "dns+nft"
 # 沙盒 IPv6 不用于解析；关闭 IPv6 出站，避免策略旁路。
@@ -31,9 +31,12 @@ disable_ipv6 = true
 [docker]
 # 文档解析沙盒位于独立默认 bridge 网络，不加入业务容器网络。
 network_mode = "bridge"
-# OpenSandbox 在容器中运行，返回给 Go SDK 的数据平面端点使用宿主机网关名。
+# OpenSandbox 和 Go API 通过 host-gateway 解析宿主机地址；该值是 Docker 默认 bridge 网关。
 host_ip = "host.docker.internal"
-# 每个临时沙盒使用的宿主机端口范围；release-1.1.0 会将端口发布到 0.0.0.0，必须另配宿主机防火墙。
+# release-1.2.1 支持指定宿主机发布地址；仅绑定 Docker 默认 bridge 网关，不绑定公网网卡。
+# 若 Docker 默认 bridge 网关不是 172.17.0.1，须改成 `docker network inspect bridge` 显示的 Gateway。
+publish_host = "172.17.0.1"
+# 每个临时沙盒使用的宿主机端口范围；发布仅作用于上面的 bridge 网关地址。
 port_range_min = 40000
 port_range_max = 60000
 # 限制沙盒容器能力，禁止提权。

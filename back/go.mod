@@ -3,7 +3,7 @@ module myai-knowledge
 go 1.26.0
 
 require (
-	github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.1.0
+	github.com/alibaba/OpenSandbox/sdks/sandbox/go v1.2.1
 	github.com/gin-gonic/gin v1.12.0
 	github.com/google/uuid v1.6.0
 	github.com/hibiken/asynq v0.25.1

@@ -3,8 +3,8 @@ name: myai-knowledge-opensandbox
 
 services:
   opensandbox-server:
-    # 固定已验收版本及官方发布清单中的镜像摘要，避免 tag 被替换后运行契约漂移。
-    image: docker.io/opensandbox/server:release-1.1.0@sha256:68ca0212a2749b2c73096ce2ec0264455c64442c45f81007db442f52bf84c9d1
+    # 固定支持 Docker 发布地址绑定的稳定版本及官方 BOM 摘要。
+    image: docker.io/opensandbox/server:release-1.2.1@sha256:07f9b39adb8cadf68357dd1b86367068210e960fc4cb50e11b75176387557ea7
     restart: unless-stopped
     init: true
     extra_hosts:

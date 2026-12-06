@@ -2,7 +2,9 @@ package ingest
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +47,7 @@ func TestOpenSandboxLiveDefaultDeny(t *testing.T) {
 	if err != nil {
 		t.Fatalf("隔离 OpenSandbox 无法创建测试沙盒：%v", err)
 	}
+	assertOpenSandboxPublishedPorts(t, sandbox)
 	defer sandbox.Close()
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -74,6 +77,48 @@ sys.exit(0)`
 	}
 	if execution.ExitCode == nil || *execution.ExitCode != 0 {
 		t.Fatal("解析沙盒可通过 IPv4 或 IPv6 直连公网；默认拒绝出站策略未生效")
+	}
+}
+
+// assertOpenSandboxPublishedPorts 在显式设置期望值时，核对 Docker 实际绑定地址而非仅检查配置文本。
+func assertOpenSandboxPublishedPorts(t *testing.T, sandbox *opensandbox.Sandbox) {
+	t.Helper()
+	expected := os.Getenv("KNOWLEDGE_TEST_OPENSANDBOX_EXPECTED_PUBLISH_HOST")
+	if expected == "" {
+		return
+	}
+	// 1. 网络策略的动态端口绑定在 OpenSandbox egress sidecar 上，按沙盒 ID 标签找到实际容器。
+	containerID, err := exec.CommandContext(t.Context(), "docker", "ps", "--quiet", "--filter", "label=opensandbox.io/egress-sidecar-for="+sandbox.ID()).Output()
+	if err != nil {
+		t.Fatalf("查询隔离沙盒的 egress sidecar 失败：%v", err)
+	}
+	containerIDs := strings.Fields(string(containerID))
+	if len(containerIDs) != 1 {
+		t.Fatalf("隔离沙盒 egress sidecar 数量异常：%d", len(containerIDs))
+	}
+	// 2. 使用 Docker Daemon 的实时容器映射核对每个临时端口，禁止公网地址或全网卡绑定。
+	output, err := exec.CommandContext(t.Context(), "docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", containerIDs[0]).Output()
+	if err != nil {
+		t.Fatalf("读取隔离沙盒的 Docker 端口映射失败：%v", err)
+	}
+	var ports map[string][]struct {
+		HostIP   string `json:"HostIp"`   // Docker 实际绑定的宿主机 IPv4/IPv6 地址。
+		HostPort string `json:"HostPort"` // Docker 实际分配的宿主机动态端口。
+	}
+	if err := json.Unmarshal(output, &ports); err != nil {
+		t.Fatalf("解析隔离沙盒的 Docker 端口映射失败：%v", err)
+	}
+	observed := false
+	for containerPort, bindings := range ports {
+		for _, binding := range bindings {
+			observed = true
+			if binding.HostPort == "" || binding.HostIP != expected {
+				t.Fatalf("沙盒端口未限制到指定 Docker bridge 地址：容器端口 %s，宿主机绑定 %s:%s，期望 %s", containerPort, binding.HostIP, binding.HostPort, expected)
+			}
+		}
+	}
+	if !observed {
+		t.Fatal("隔离沙盒没有实际发布可检查的动态端口")
 	}
 }
 
