@@ -119,7 +119,7 @@ Go Chunker 保持表格行完整，必要时在续表重复表头，并把 headi
 - **首批只读工具为** `list_knowledge_bases`、`search_knowledge`、`read_source`、`read_chunk_context`。已装配图谱只读通道时可授权 `query_graph`，接收 `kb_id`、`entity`、可选 `max_hops: 1` 和 `top_k`，返回带权威出处的一跳关系。不提供 `ask`、文档写入或原件下载工具。`tools/list` 按当前 Token 工具白名单注册，`tools/call` 重新执行授权交集、速率与响应预算检查。
 - 正式 `/mcp` 使用官方 Go SDK 无状态 Streamable HTTP。Bearer Token 每次请求从 PostgreSQL 实时核验，工具调用再次交集校验知识库授权与工具白名单；调用结果先写权威审计，审计存储失败时不返回知识正文。响应受 Token 配置预算约束，来源读取只允许当前有效版本及启用切片。真实 PostgreSQL、OpenSearch、Embedding Provider 与 OpenSandbox 联调仍须在 GA 隔离环境完成。
 - 部署级 Embedding API Key 由运行环境注入，绑定固定协议与用途，并经过 `modelegress` 的 DNS/IP/TLS/重定向策略。空间 BYOK 管理使用平台端点目录、空间授权和独立加密凭证，合成连接验证已接通。知识库用量管控、Profile 绑定和实际文档调用审计单独验收。
-- 审计列表由 PostgreSQL `knowledge_governance_audit` 游标分页；动作字典是稳定编码的只读映射。查询事件只覆盖事务内已持久化的成功变更与已实现的 MCP 工具调用，不能把运行日志或未记录的失败请求表述为完整安全审计。
+- 审计列表由 PostgreSQL `knowledge_governance_audit` 游标分页；动作字典是稳定编码的只读映射。除事务内成功变更与 MCP 工具调用外，API 入口对已认证 REST 请求的拒绝/失败记录方法、路由模板、状态码和核验后的资源范围；不保存请求体、查询、邮箱或密钥。匿名无效凭证不伪造账号主体，因此此日志不等同匿名流量安全监控，也不能替代运行日志或供应商账单。
 - **MCP 响应使用结构化证据。** 文本内容只做模型可读摘要，`structuredContent` 返回文档、版本、Chunk、修订号、来源定位和截断标记；索引只返回候选 ID，正文及引用必须从 PostgreSQL 权威状态回查。图谱/模型降级原因在对应通道接通后再扩展契约，不合成当前不存在的状态。
 
 当前已有 [BM25 合成样本与协议验证](bm25-evaluation.md)，不等同于正式发布或完整黄金问题集。
@@ -131,7 +131,7 @@ Go Chunker 保持表格行完整，必要时在续表重复表头，并把 headi
 - 后端可选从 `KNOWLEDGE_CREDENTIAL_KEK_CURRENT` 与 `KNOWLEDGE_CREDENTIAL_KEKS_JSON` 同时读取 KEK 密钥环；任一缺失或 JSON/版本/密钥长度非法时，完整性校验失败并拒绝启动。两项均空时仍可按未配置状态启动。
 - 密钥环格式为 JSON 对象，键是 1–64 字节的版本标识，值是标准 Base64 编码的 32 字节随机 KEK；最多 16 个版本、环境配置不超过 16 KiB。当前版本必须存在。KEK 只保存在 Go 进程内存中，启动错误和日志不回显原值。
 - `credentialcrypt.Vault` 使用随机 DEK 加密 API Key，再由版本化 KEK 包装 DEK；AES-256-GCM AAD 绑定凭证归属范围（具体 `space_id` 或固定 `platform`）、`endpoint_id` 和 `credential_id`，DEK 包装额外绑定 KEK 版本。KEK 轮换通过 `Rewrap` 只重包 DEK，不改写 API Key 密文。进程退出时清零 Vault 持有的 KEK 缓冲区。
-- 平台管理员运行配置只显示密钥环是否已装载，不公开 KEK 版本列表或任何密钥。加载密钥环后启用空间 BYOK 与平台共享凭证管理。空间凭证和知识库模型绑定在发出 HTTPS 请求前重新核验当前端点、空间外发政策、凭证版本及 KEK 密文归属；平台共享凭证只对端点白名单中的空间可见，撤销前通过全局引用视图与绑定事务行锁防止并发穿透。平台管理员可通过固定合成样例测试共享凭证；真实供应商联通性与 Embedding/Rerank 用量审计仍待隔离部署验收。
+- 平台管理员运行配置只显示密钥环是否已装载，不公开 KEK 版本列表或任何密钥。加载密钥环后启用空间 BYOK 与平台共享凭证管理。空间凭证和知识库模型绑定在发出 HTTPS 请求前重新核验当前端点、空间外发政策、凭证版本及 KEK 密文归属；平台共享凭证只对端点白名单中的空间可见，撤销前通过全局引用视图与绑定事务行锁防止并发穿透。平台管理员可通过固定合成样例测试共享凭证；Rerank 和 Embedding 已把供应商明确报告的用量字段写入调用审计，未知用量不推算。Embedding 用量审计覆盖检索、发布、重建和切片修订；真实供应商响应兼容及计费口径仍待隔离部署验收。
 - 配置样例只可使用随机测试 KEK。生产 KEK 应从部署密钥管理设施注入 `.env` 或容器 secret；不得提交到仓库。密钥轮换须先让新旧 KEK 同时可解包、将当前版本切至新 KEK、完成数据库密文重包并验证无旧版本记录后，才可移除旧 KEK。
 
 - 每个 Base URL 由平台登记端点控制能力、主机、端口、类别（外网/内网）和允许空间。URL 导入与 BYOK 请求关闭自动重定向，限制协议/端口及 DNS 答案。
