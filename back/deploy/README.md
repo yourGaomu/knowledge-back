@@ -10,7 +10,7 @@
 - `ghcr.io/yourgaomu/knowledge-back-parser:main` 和 `:latest`
 - 对应不可变的 `:sha-<commit>` 镜像
 
-仓库必须启用 GitHub Actions。Workflow 在运行测试时启动临时 PostgreSQL、Redis 和 OpenSearch 2.19.3 服务，使真实数据库审计/MCP、索引发布、BM25 与 k-NN 集成测试进入发布门禁；OpenSandbox live 测试仍需隔离控制面和专用凭证，未配置时会明确跳过。Workflow 使用仓库自带 `GITHUB_TOKEN` 和 `packages: write` 发布到 GHCR，不需要另设发布 PAT。GitHub 官方支持用 `GITHUB_TOKEN` 配合 `packages: write` 从 Actions 发布容器镜像。私有镜像部署时，服务器需 `docker login ghcr.io`；同时要在 `.env` 配置 `KNOWLEDGE_OPENSANDBOX_IMAGE_USERNAME` 和只含 `read:packages` 权限的 `KNOWLEDGE_OPENSANDBOX_IMAGE_PASSWORD`，因为 OpenSandbox 的 Docker Runtime 独立拉取 Parser 镜像。不要为了省去凭证而公开企业 Parser 包。
+仓库必须启用 GitHub Actions。Workflow 在运行测试时启动临时 PostgreSQL、Redis、OpenSearch 2.19.3 和 OpenSandbox 1.2.1 服务；OpenSandbox live 测试使用本地构建的 Parser 镜像，明确验收默认拒绝出站、文件/Protobuf 往返、沙盒清理和动态端口绑定地址，配置缺失或测试跳过都会使发布门禁失败。Workflow 使用仓库自带 `GITHUB_TOKEN` 和 `packages: write` 发布到 GHCR，不需要另设发布 PAT。私有镜像部署时，服务器需 `docker login ghcr.io`；同时要在 `.env` 配置 `KNOWLEDGE_OPENSANDBOX_IMAGE_USERNAME` 和只含 `read:packages` 权限的 `KNOWLEDGE_OPENSANDBOX_IMAGE_PASSWORD`，因为 OpenSandbox 的 Docker Runtime 独立拉取 Parser 镜像。不要为了省去凭证而公开企业 Parser 包。
 
 生产部署建议把 `.env` 中两个 `:main` 标签改成同一组 `:sha-...`，固定 Go 与 Python 镜像版本。
 
@@ -134,7 +134,14 @@ docker compose --env-file .env -f compose.backend.yaml up -d
 docker compose --env-file .env -f compose.backend.yaml ps
 ```
 
-9. 如要启用 OpenSandbox，先确认宿主机防火墙后端及公网网卡，并在启动沙盒前限制动态执行端口。Compose、execd 和 egress 镜像均按 [OpenSandbox release-1.1.0 官方 BOM](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/docs/releases/1.1.0.yaml) 固定摘要。该版本将临时端口发布到 `0.0.0.0`；TOML 配置没有 `publish_host` 选项，不能靠 `opensandbox.toml` 把端口绑定到 Docker bridge。依据该版本的 [Docker 端口分配实现](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/server/opensandbox_server/services/docker/port_allocator.py) 和 [配置定义](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.1.0/server/opensandbox_server/config.py)，`host_ip = "host.docker.internal"` 只决定返回给 Go SDK 的端点地址，不限制监听网卡。可在使用 Docker iptables 防火墙后端时，对公网入口网卡设置以下规则（将 `eth0` 换成实际公网网卡；规则在启动 OpenSandbox 前加入）：
+9. 如要启用 OpenSandbox，使用 Server/execd/egress 同一版本的 1.2.1 稳定镜像与 Go SDK。该版本在 Docker Runtime 增加 `publish_host`，可将临时沙盒端口绑定到明确 IPv4 地址；见 [release-1.2.1 官方 BOM](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.2.1/docs/releases/1.2.1.yaml)、[Docker 配置](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.2.1/server/configuration.md)及[端口分配器](https://github.com/opensandbox-group/OpenSandbox/blob/release-1.2.1/server/opensandbox_server/services/docker/port_allocator.py)。升级前先确认 Docker 默认 bridge 网关，并把 `opensandbox.toml` 的 `publish_host` 改为该 Gateway：
+
+```bash
+# 读取 Docker 默认 bridge 的 Gateway；当前配置文件示例使用 172.17.0.1。
+docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+`host_ip = "host.docker.internal"` 是返回给 Go SDK 的可达主机名；`publish_host` 必须填写上一步实际的 IPv4 地址，而不是该主机名。后端和 OpenSandbox Compose 都将 `host.docker.internal` 映射到 Docker `host-gateway`，使容器从 bridge gateway 访问动态端口。`publish_host` 只绑定 Docker bridge 网关地址，不监听公网网卡；不要设置为 `0.0.0.0` 或公网地址。云侧仍建议拒绝公网 TCP/UDP `40000-60000` 作为纵深防护。使用 iptables 后端时可对公网入口网卡额外加拒绝规则（将 `eth0` 换成实际公网网卡；先备份现有防火墙配置并持久化）：
 
 ```bash
 # 查看默认公网路由并人工确认网卡名称，不要直接假定为 eth0。
@@ -148,7 +155,7 @@ iptables -C DOCKER-USER -i "$EXT_IF" -p udp -m conntrack --ctorigdstport 40000:6
   || iptables -I DOCKER-USER 1 -i "$EXT_IF" -p udp -m conntrack --ctorigdstport 40000:60000 -j DROP
 ```
 
-`DOCKER-USER` 中的 `--ctorigdstport` 匹配 Docker DNAT 前的宿主机发布端口。IPv6 已启用且公网可达时，必须在对应 IPv6 防火墙路径上建立同等拒绝规则；不得因 IPv4 规则存在就假定 IPv6 也已隔离。若 Docker 使用 nftables 后端，上述 iptables 命令不适用，应在宿主机自己的转发防火墙链中实现并实测等效规则。规则需要通过服务器实际使用的防火墙管理器持久化，并确保 Docker 重启后仍在 `DOCKER-USER` 链中；云安全组也应拒绝公网入站 TCP/UDP `40000-60000` 作为额外防护。不得清空或重建 Docker 管理的防火墙链。
+`DOCKER-USER` 中的 `--ctorigdstport` 匹配 Docker DNAT 前的宿主机发布端口。此主机防火墙规则是纵深防护；即使未添加，正确的 `publish_host` 也不应把监听端口绑定到公网地址。若 Docker 使用 nftables 后端，上述 iptables 命令不适用，应在宿主机自己的转发防火墙链中实现并实测等效规则。规则需要通过服务器实际使用的防火墙管理器持久化，并确保 Docker 重启后仍生效。不得清空或重建 Docker 管理的防火墙链。
 10. 启动 OpenSandbox：
 
 ```bash
@@ -157,7 +164,7 @@ docker compose --env-file .env -f compose.opensandbox.yaml up -d
 docker compose --env-file .env -f compose.opensandbox.yaml ps
 ```
 
-两个 Compose 通过 `myai-knowledge-sandbox-control` 私有 Docker 网络通信，不需要把 OpenSandbox API 发布到公网。`OPENSANDBOX_HOST_PORT` 仅绑定宿主机 loopback 用于健康诊断。**OpenSandbox release-1.1.0 创建的临时执行端口会发布在所有 IPv4 主机网卡上**，所以必须完成上一节的宿主机/云侧入站过滤；`opensandbox.toml` 的 `host_ip` 不是绑定控制项。上线验收时要同时确认：公网侧无法访问临时执行端口，Go 后端仍能通过 `host.docker.internal` 连接它。解析请求固定发送 `defaultAction=deny` 且不配置任何允许规则；`opensandbox.toml` 同时启用 `dns+nft` 并关闭沙盒 IPv6，避免通过直接 IP 或 IPv6 绕过域名策略。该限制意味着解析沙盒不应访问互联网、Embedding 服务、PostgreSQL、Redis、MinIO 或 OpenSearch；模型密钥和业务凭证不会传入沙盒。
+两个 Compose 通过 `myai-knowledge-sandbox-control` 私有 Docker 网络通信，不需要把 OpenSandbox API 发布到公网。`OPENSANDBOX_HOST_PORT` 仅绑定宿主机 loopback 用于健康诊断。release-1.2.1 会将每个临时执行端口绑定到 `publish_host` 指定的 Docker bridge Gateway；必须核实其不是公网网卡地址。上线验收同时确认：服务器动态端口只绑定 bridge Gateway、后端容器能通过 `host.docker.internal` 完成文件往返、公网侧无法访问该动态端口。现有 release-1.1.0 不支持此绑定设置；在完成镜像升级前，其动态端口仍可能监听所有 IPv4 网卡，不能因修改 TOML 或容器只绑定 localhost 的管理 API 而视为已隔离。解析请求固定发送 `defaultAction=deny` 且不配置任何允许规则；`opensandbox.toml` 同时启用 `dns+nft` 并关闭沙盒 IPv6，避免通过直接 IP 或 IPv6 绕过域名策略。该限制意味着解析沙盒不应访问互联网、Embedding 服务、PostgreSQL、Redis、MinIO 或 OpenSearch；模型密钥和业务凭证不会传入沙盒。
 
 ## 验收
 
@@ -173,15 +180,15 @@ curl --fail http://127.0.0.1:8091/healthz
 curl --fail http://127.0.0.1:8090/health
 ```
 
-执行器接口、策略容器及解析入口可在独立隔离环境运行真实验收。设置 `KNOWLEDGE_TEST_OPENSANDBOX_ENDPOINT`、`KNOWLEDGE_TEST_OPENSANDBOX_API_KEY` 和 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE` 后，从仓库根目录运行：
+GitHub Actions 会自动在一次性 Runner 上启动固定摘要的 OpenSandbox Server 1.2.1、execd、egress 镜像及本地 Parser 镜像，运行以下 live 用例；必须显示 PASS，未配置或 SKIP 会使发布失败。手动运行时，设置 `KNOWLEDGE_TEST_OPENSANDBOX_ENDPOINT`、`KNOWLEDGE_TEST_OPENSANDBOX_API_KEY`、`KNOWLEDGE_TEST_OPENSANDBOX_IMAGE`；要同时核验 Docker 实际绑定地址，还需设置 `KNOWLEDGE_TEST_OPENSANDBOX_EXPECTED_PUBLISH_HOST`，测试主机需安装 Docker CLI 且可访问同一 Daemon。然后从后端项目根目录运行：
 
 ```bash
 go test -count=1 -v ./internal/ingest -run 'TestOpenSandboxLive(DefaultDeny|ParserRoundTrip)'
 ```
 
-拒绝出站用例会在一次性合成沙盒中直连尝试公共 IPv4 和 IPv6 地址，并要求连接均失败；解析往返用例要求测试镜像是含 `parser_worker/sandbox_task.py` 及其依赖的 Parser 镜像，实际检查文件上传、Protobuf IR 下载及来源行号。两个用例都会清理一次性沙盒。可用 `KNOWLEDGE_TEST_OPENSANDBOX_PROTOCOL`、`KNOWLEDGE_TEST_OPENSANDBOX_TASK` 指定测试协议或镜像内解析入口；私有镜像凭证通过 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_USERNAME` 与 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_PASSWORD` 成对提供。不要把生产控制面凭证写入 `.env.example` 或提交到仓库。
+拒绝出站用例会在一次性合成沙盒中直连尝试公共 IPv4 和 IPv6 地址，并要求连接均失败；同时逐项检查 Docker 实际发布端口都只绑定到 `KNOWLEDGE_TEST_OPENSANDBOX_EXPECTED_PUBLISH_HOST`，拒绝 `0.0.0.0`、其他网卡或空端口映射。解析往返用例要求镜像内包含 `parser_worker/sandbox_task.py` 及其依赖，实际检查文件上传、Protobuf IR 下载及来源行号。所有用例都会清理一次性沙盒。可用 `KNOWLEDGE_TEST_OPENSANDBOX_PROTOCOL`、`KNOWLEDGE_TEST_OPENSANDBOX_TASK` 指定测试协议或镜像内解析入口；私有镜像凭证通过 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_USERNAME` 与 `KNOWLEDGE_TEST_OPENSANDBOX_IMAGE_PASSWORD` 成对提供。不要把生产控制面凭证写入 `.env.example` 或提交到仓库。
 
-随后登录管理端“系统健康”页，确认 `OpenSandbox 沙盒解析` 显示“已配置”，运行合成测试，再切换解析模式并上传一份测试文档。OpenSandbox Docker Runtime 需要挂载 Docker Socket；该权限可控制宿主机 Docker，请限制该服务所在网络、妥善保管 API Key，并避免开放控制 API 或 Docker bridge 动态端口到公网。OpenSandbox API Key 仅传给生命周期服务；GHCR 读取 PAT 只用于服务端拉取镜像，不会注入解析沙盒。未运行隔离环境实测前，不应将配置文件语法检查或单元测试视为 OpenSandbox 已验收。
+随后登录管理端“系统健康”页，确认 `OpenSandbox 沙盒解析` 显示“已配置”，运行合成测试，再切换解析模式并上传一份测试文档。OpenSandbox Docker Runtime 需要挂载 Docker Socket；该权限可控制宿主机 Docker，请限制该服务所在网络并妥善保管 API Key。OpenSandbox API Key 仅传给生命周期服务；GHCR 读取 PAT 只用于服务端拉取镜像，不会注入解析沙盒。CI live 测试仅证明隔离测试主机上的配置和行为；部署服务器升级到 1.2.1 后仍须实测动态端口仅绑定 Docker bridge Gateway、后端容器连通、外网不可达及真实解析健康状态。服务器上仍运行 1.1.0 时，不得把未来配置的 `publish_host` 当成已生效的隔离措施。
 
 发布 PDF 派生页功能时，同步更新 API、常驻 Python Parser 和 OpenSandbox 使用的 Parser 镜像。页图按查询时的活动解析策略生成。常驻 gRPC 与沙盒共用 Poppler 渲染器，页图最长边为 1800 像素，总页数包含空白页。一次预览只生成所请求的一页，产物不进入持久化文件或共享 HTTP 缓存。沙盒镜像需支持 `sandbox_task.py --preview-page`，可通过上面的解析往返用例验证。
 

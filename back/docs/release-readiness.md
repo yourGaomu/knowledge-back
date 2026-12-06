@@ -42,11 +42,11 @@
 - [x] 实现 BM25/向量独立召回、OpenSearch k-NN 内授权/版本过滤、权威库二次复核及固定 RRF；向量服务未配置或 Profile 不匹配时显式关闭/拒绝。
 - [x] 实现无状态 Streamable HTTP MCP、Bearer Token 实时认证、4 个只读工具、每次调用授权交集复核、速率/响应预算、调用审计与撤权即时生效。MCP 通过专用凭证查询进入限域只读上下文，REST 会话查询继续隔离 MCP 凭证。官方 SDK 与隔离 PostgreSQL 已验收初始化、列库与检索的授权、审计和撤销。
 - [x] OpenSandbox 解析策略由管理员可切换，临时沙盒不接入业务容器网络；API 请求固定默认拒绝出站，部署配置启用 `dns+nft` 并禁用沙盒 IPv6。
-- [ ] OpenSandbox `release-1.1.0` 动态执行端口会发布到宿主机 `0.0.0.0`；部署说明已纠正，仍须在目标服务器按实际 Docker 防火墙后端配置并持久化公网入站拒绝，且从公网和后端容器双向验证。配置文件的 `host_ip` 不构成绑定限制。
-- [ ] 2026-12-06 对现有服务器的只读检查确认：OpenSandbox API 宿主端口只绑定回环，但宿主机 `iptables` INPUT 默认 ACCEPT、UFW 未安装，Docker `DOCKER-USER` 未见 40000–60000 拒绝规则；云侧防火墙未核实。公网可达性尚未证明。在防火墙配置并双向验证前，不运行线上沙盒测试或升级服务。
+- [ ] OpenSandbox `release-1.1.0` 当前仍将动态执行端口发布到 `0.0.0.0`。部署方案与 Go SDK 已升级至官方稳定 `release-1.2.1`；其 `publish_host` 绑定 Docker 默认 bridge Gateway（示例 `172.17.0.1`），后端和沙盒控制面用 `host.docker.internal` 访问。目标服务器须在维护窗口升级、确认实际 Gateway，并验证临时端口没有绑定公网网卡；额外的云侧拒绝规则作为纵深防护。
+- [ ] 2026-12-06 对现有服务器的只读检查确认：OpenSandbox 1.1.0 API 宿主端口只绑定回环，但宿主机 `iptables` INPUT 默认 ACCEPT、UFW 未安装，Docker `DOCKER-USER` 未见 40000–60000 拒绝规则；云侧防火墙未核实。此前的实际 OpenSandbox 1.1.0 动态端口暴露风险在完成 1.2.1 升级并从公网/后端容器双向验证前仍未消除。不得把尚未部署的 `publish_host` 配置视为生效。
 - [x] 管理端和 MCP 共用治理授权、检索 Service、来源读取与权威 PostgreSQL 回查。
 - [x] 使用隔离 PostgreSQL、Redis 与 OpenSearch 2.19.3 验收 BM25/CJK 查询、向量物理索引创建/Profile 绑定/k-NN 过滤、发布刷新、撤权/快照重查以及 Streamable HTTP MCP 范围、调用审计与撤权。
-- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI，线上 OpenSandbox 虽已运行但 live 测试因动态端口边界未验收而未执行。生产双索引局部失败恢复、真实 Embedding Key、OpenSandbox 临时端口公网隔离及沙盒解析/出站隔离仍需在部署级隔离环境验收。
+- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI。发布工作流正在加入隔离 OpenSandbox 1.2.1 live 服务，待 Actions 实际运行确认测试不得 SKIP。生产双索引局部失败恢复、真实 Embedding Key、服务器 1.2.1 动态端口绑定、外网不可达及沙盒出站隔离仍需在部署级隔离环境验收。
 
 ### M2：企业文档运维与模型配置
 

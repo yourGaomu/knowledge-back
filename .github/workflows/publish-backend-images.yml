@@ -113,6 +113,12 @@ jobs:
       KNOWLEDGE_UPLOAD_TEST_S3_ENDPOINT: 127.0.0.1:9000
       KNOWLEDGE_UPLOAD_TEST_S3_ACCESS_KEY: KNOWLEDGETESTACCESS
       KNOWLEDGE_UPLOAD_TEST_S3_SECRET_KEY: knowledge-test-secret-only
+      # OpenSandbox live 测试使用当前稳定 Server/Parser 组合及临时专用 API Key。
+      KNOWLEDGE_TEST_OPENSANDBOX_ENDPOINT: 127.0.0.1:8090
+      KNOWLEDGE_TEST_OPENSANDBOX_PROTOCOL: http
+      KNOWLEDGE_TEST_OPENSANDBOX_API_KEY: knowledge-ci-opensandbox-test-key
+      KNOWLEDGE_TEST_OPENSANDBOX_IMAGE: knowledge-parser-ci:test
+      KNOWLEDGE_TEST_OPENSANDBOX_EXPECTED_PUBLISH_HOST: 127.0.0.1
     steps:
       - name: 检出仓库
         uses: actions/checkout@v7
@@ -172,6 +178,78 @@ jobs:
         run: python -m unittest discover -s parser_worker -v
         working-directory: back
 
+      - name: 构建隔离 OpenSandbox 解析镜像
+        run: docker build --file Dockerfile --target parser --tag knowledge-parser-ci:test .
+        working-directory: back
+
+      - name: 启动隔离 OpenSandbox live 测试控制面
+        run: |
+          set -euo pipefail
+          server_image='docker.io/opensandbox/server:release-1.2.1@sha256:07f9b39adb8cadf68357dd1b86367068210e960fc4cb50e11b75176387557ea7'
+          docker pull "$server_image"
+          docker pull 'docker.io/opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23'
+          docker pull 'docker.io/opensandbox/egress:release-1.2.1@sha256:84b98d3b5989a87389c977f6433f8cd3c7998d03aa15aaae41ebcb15b7eb8000'
+
+          cat > "$RUNNER_TEMP/opensandbox-ci.toml" <<'EOF'
+          [server]
+          host = "0.0.0.0"
+          port = 8090
+          max_sandbox_timeout_seconds = 120
+
+          [proxy]
+          resolve_internal = false
+
+          [log]
+          level = "INFO"
+
+          [runtime]
+          type = "docker"
+          execd_image = "docker.io/opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23"
+
+          [egress]
+          image = "docker.io/opensandbox/egress:release-1.2.1@sha256:84b98d3b5989a87389c977f6433f8cd3c7998d03aa15aaae41ebcb15b7eb8000"
+          mode = "dns+nft"
+          disable_ipv6 = true
+
+          [docker]
+          network_mode = "bridge"
+          host_ip = "127.0.0.1"
+          publish_host = "127.0.0.1"
+          port_range_min = 40000
+          port_range_max = 40100
+          drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+          no_new_privileges = true
+          pids_limit = 4096
+
+          [ingress]
+          mode = "direct"
+
+          [store]
+          type = "sqlite"
+          path = "/data/opensandbox.db"
+          EOF
+
+          docker volume create knowledge-test-opensandbox-data >/dev/null
+          docker run -d --name knowledge-test-opensandbox \
+            --add-host host.docker.internal:host-gateway \
+            --publish 127.0.0.1:8090:8090 \
+            --env SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml \
+            --env OPENSANDBOX_SERVER_API_KEY="$KNOWLEDGE_TEST_OPENSANDBOX_API_KEY" \
+            --volume /var/run/docker.sock:/var/run/docker.sock \
+            --volume "$RUNNER_TEMP/opensandbox-ci.toml:/etc/opensandbox/config.toml:ro" \
+            --volume knowledge-test-opensandbox-data:/data \
+            "$server_image"
+
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8090/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs knowledge-test-opensandbox >&2
+          echo "隔离 OpenSandbox Server 在 120 秒内未就绪" >&2
+          exit 1
+
       - name: 运行 Go 测试与真实解析预览联调
         run: |
           set -euo pipefail
@@ -183,6 +261,8 @@ jobs:
               wait "$parser_pid" 2>/dev/null || true
             fi
             docker rm -f "$s3_container" >/dev/null 2>&1 || true
+          docker rm -f knowledge-test-opensandbox >/dev/null 2>&1 || true
+          docker volume rm knowledge-test-s3-data knowledge-test-opensandbox-data >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
 
@@ -216,23 +296,26 @@ jobs:
           parser_pid=$!
           for attempt in $(seq 1 30); do
             if python -c 'import socket; socket.create_connection(("127.0.0.1", 15051), timeout=0.5).close()' 2>/dev/null; then
-              go test -count=1 -v \
-                -run '^(TestPostgresResumableUpload|TestPostgresAuditsAuthenticatedRESTDenialsWithoutRequestData|TestPostgresEmbeddingUsageAuditStoresOnlyReportedUsage)$' \
-                ./internal/governance/httpapi 2>&1 | tee "$RUNNER_TEMP/knowledge-live-upload-audit.log"
+              if ! go test -count=1 -v ./... > "$RUNNER_TEMP/knowledge-go-tests.log" 2>&1; then
+                cat "$RUNNER_TEMP/knowledge-go-tests.log" >&2
+                exit 1
+              fi
               for test_name in \
                 TestPostgresResumableUpload \
                 TestPostgresAuditsAuthenticatedRESTDenialsWithoutRequestData \
-                TestPostgresEmbeddingUsageAuditStoresOnlyReportedUsage; do
-                if grep -F -- "--- SKIP: $test_name" "$RUNNER_TEMP/knowledge-live-upload-audit.log"; then
+                TestPostgresEmbeddingUsageAuditStoresOnlyReportedUsage \
+                TestOpenSandboxLiveDefaultDeny \
+                TestOpenSandboxLiveParserRoundTrip; do
+                if grep -F -- "--- SKIP: $test_name" "$RUNNER_TEMP/knowledge-go-tests.log"; then
                   echo "必须的隔离集成测试被跳过：$test_name" >&2
                   exit 1
                 fi
-                if ! grep -Fq -- "--- PASS: $test_name" "$RUNNER_TEMP/knowledge-live-upload-audit.log"; then
+                if ! grep -Fq -- "--- PASS: $test_name" "$RUNNER_TEMP/knowledge-go-tests.log"; then
                   echo "未发现必须的隔离集成测试通过记录：$test_name" >&2
                   exit 1
                 fi
               done
-              go test ./...
+              echo "Go 全量测试及五项关键 PostgreSQL/S3/OpenSandbox live 测试通过"
               go vet ./...
               exit 0
             fi
