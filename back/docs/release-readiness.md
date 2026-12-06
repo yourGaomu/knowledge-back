@@ -43,9 +43,10 @@
 - [x] 实现无状态 Streamable HTTP MCP、Bearer Token 实时认证、4 个只读工具、每次调用授权交集复核、速率/响应预算、调用审计与撤权即时生效。MCP 通过专用凭证查询进入限域只读上下文，REST 会话查询继续隔离 MCP 凭证。官方 SDK 与隔离 PostgreSQL 已验收初始化、列库与检索的授权、审计和撤销。
 - [x] OpenSandbox 解析策略由管理员可切换，临时沙盒不接入业务容器网络；API 请求固定默认拒绝出站，部署配置启用 `dns+nft` 并禁用沙盒 IPv6。
 - [ ] OpenSandbox `release-1.1.0` 动态执行端口会发布到宿主机 `0.0.0.0`；部署说明已纠正，仍须在目标服务器按实际 Docker 防火墙后端配置并持久化公网入站拒绝，且从公网和后端容器双向验证。配置文件的 `host_ip` 不构成绑定限制。
+- [ ] 2026-12-06 对现有服务器的只读检查确认：OpenSandbox API 宿主端口只绑定回环，但宿主机 `iptables` INPUT 默认 ACCEPT、UFW 未安装，Docker `DOCKER-USER` 未见 40000–60000 拒绝规则；云侧防火墙未核实。公网可达性尚未证明。在防火墙配置并双向验证前，不运行线上沙盒测试或升级服务。
 - [x] 管理端和 MCP 共用治理授权、检索 Service、来源读取与权威 PostgreSQL 回查。
 - [x] 使用隔离 PostgreSQL、Redis 与 OpenSearch 2.19.3 验收 BM25/CJK 查询、向量物理索引创建/Profile 绑定/k-NN 过滤、发布刷新、撤权/快照重查以及 Streamable HTTP MCP 范围、调用审计与撤权。
-- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；当前环境无 Docker CLI/OpenSandbox 控制面，新增的 OpenSandbox live 默认拒绝与 Parser 文件往返测试均无法执行。生产双索引局部失败恢复、真实 Embedding Key、OpenSandbox 临时端口公网隔离及沙盒解析/出站隔离仍需在部署级隔离环境验收。
+- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI，线上 OpenSandbox 虽已运行但 live 测试因动态端口边界未验收而未执行。生产双索引局部失败恢复、真实 Embedding Key、OpenSandbox 临时端口公网隔离及沙盒解析/出站隔离仍需在部署级隔离环境验收。
 
 ### M2：企业文档运维与模型配置
 
