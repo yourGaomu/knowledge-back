@@ -196,7 +196,7 @@ jobs:
           docker pull 'docker.io/opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23'
           docker pull 'docker.io/opensandbox/egress:release-1.2.1@sha256:84b98d3b5989a87389c977f6433f8cd3c7998d03aa15aaae41ebcb15b7eb8000'
 
-          cat > "$RUNNER_TEMP/opensandbox-ci.toml" <<'EOF'
+          cat > "$RUNNER_TEMP/opensandbox-ci.toml" <<EOF
           [server]
           host = "0.0.0.0"
           port = 8090
