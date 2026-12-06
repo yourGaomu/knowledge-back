@@ -109,6 +109,10 @@ jobs:
       KNOWLEDGE_TEST_NEO4J_PASSWORD: knowledge-test-password
       KNOWLEDGE_TEST_OPENSEARCH_URL: http://127.0.0.1:9200
       KNOWLEDGE_TEST_KNN_URL: http://127.0.0.1:9200
+      # 临时 S3 兼容服务只用于验证真实分片续传 REST 链路。
+      KNOWLEDGE_UPLOAD_TEST_S3_ENDPOINT: 127.0.0.1:9000
+      KNOWLEDGE_UPLOAD_TEST_S3_ACCESS_KEY: KNOWLEDGETESTACCESS
+      KNOWLEDGE_UPLOAD_TEST_S3_SECRET_KEY: knowledge-test-secret-only
     steps:
       - name: 检出仓库
         uses: actions/checkout@v7
@@ -170,13 +174,46 @@ jobs:
 
       - name: 运行 Go 测试与真实解析预览联调
         run: |
+          set -euo pipefail
+          s3_container=knowledge-test-s3
+          parser_pid=""
+          cleanup() {
+            if [[ -n "$parser_pid" ]]; then
+              kill "$parser_pid" 2>/dev/null || true
+              wait "$parser_pid" 2>/dev/null || true
+            fi
+            docker rm -f "$s3_container" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name "$s3_container" \
+            -p 127.0.0.1:9000:9000 \
+            -v knowledge-test-s3-data:/data \
+            -e RUSTFS_ACCESS_KEY="$KNOWLEDGE_UPLOAD_TEST_S3_ACCESS_KEY" \
+            -e RUSTFS_SECRET_KEY="$KNOWLEDGE_UPLOAD_TEST_S3_SECRET_KEY" \
+            -e RUSTFS_ADDRESS=0.0.0.0:9000 \
+            -e RUSTFS_CONSOLE_ENABLE=false \
+            rustfs/rustfs:1.0.7 /data
+          s3_ready=0
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:9000/health >/dev/null; then
+              s3_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$s3_ready" != 1 ]]; then
+            docker logs "$s3_container" >&2
+            echo "临时 S3 兼容对象存储未就绪" >&2
+            exit 1
+          fi
+
           export KNOWLEDGE_PARSER_ADDR=127.0.0.1:15051
           export KNOWLEDGE_PARSER_TOKEN="$(openssl rand -hex 32)"
           export KNOWLEDGE_PARSER_TEST_ADDR="$KNOWLEDGE_PARSER_ADDR"
           export KNOWLEDGE_PARSER_TEST_TOKEN="$KNOWLEDGE_PARSER_TOKEN"
           python parser_worker/server.py > "$RUNNER_TEMP/knowledge-parser-test.log" 2>&1 &
           parser_pid=$!
-          trap 'kill "$parser_pid" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 30); do
             if python -c 'import socket; socket.create_connection(("127.0.0.1", 15051), timeout=0.5).close()' 2>/dev/null; then
               go test ./...
