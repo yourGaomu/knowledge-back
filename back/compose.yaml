@@ -131,7 +131,7 @@ services:
       # Go 图谱投影用途凭证，全部 Neo4j 连接参数留空时关闭投影。
       KNOWLEDGE_NEO4J_WRITE_USER: ${KNOWLEDGE_NEO4J_WRITE_USER:-}
       KNOWLEDGE_NEO4J_WRITE_PASSWORD: ${KNOWLEDGE_NEO4J_WRITE_PASSWORD:-}
-      # 图谱查询用途独立凭证；Neo4j Community 中它仍具有管理员级数据库权限。
+      # 图谱查询用途凭证；Community 单账号部署时与上面的投影账号填写相同值，具管理员权限。
       KNOWLEDGE_NEO4J_READ_USER: ${KNOWLEDGE_NEO4J_READ_USER:-}
       KNOWLEDGE_NEO4J_READ_PASSWORD: ${KNOWLEDGE_NEO4J_READ_PASSWORD:-}
       # 抽取任务每日空间/库请求和原文字节预算，原文单位 MiB，以 UTC 为日界。

@@ -168,9 +168,35 @@ docker compose --env-file .env -f compose.opensandbox.yaml ps
 
 ## 验收
 
-配置图谱投影时，先在目标 Neo4j 数据库执行 [neo4j-constraints.cypher](neo4j-constraints.cypher)，再在后端 `.env` 中配置 `KNOWLEDGE_NEO4J_URL`、`KNOWLEDGE_NEO4J_DATABASE`、`KNOWLEDGE_NEO4J_WRITE_USER` 和 `KNOWLEDGE_NEO4J_WRITE_PASSWORD`。Neo4j Query API 连接使用 HTTPS；回环测试地址可用 HTTP。内部 HTTPS 使用私有 CA 时，将 CA 证书放在服务器部署目录的 `secrets/neo4j-root-ca.pem`，只读挂载只提供给 Go API，并将 `KNOWLEDGE_NEO4J_CA_FILE=/run/secrets/neo4j-root-ca.pem` 写入部署 `.env`；不要把 CA 私钥或 Neo4j HTTPS 私钥挂载给后端 API。容器按 `KNOWLEDGE_NEO4J_URL` 中的主机名执行证书 SAN 校验，不能通过关闭校验绕过错误。图谱 Worker 需要正式 BM25 发布索引和空间凭证密钥环。`KNOWLEDGE_GRAPH_*_DAILY_*` 控制每 UTC 日的请求次数及待抽取原文 MiB。装配后可在“知识库设置 → 图谱抽取”绑定已有空间凭证，健康页会报告 Neo4j 探针和 `knowledge-graph` 队列。
+Neo4j 服务应加入已有 `neo4j_default` Docker 网络，证书 SAN 覆盖 Docker DNS 名 `neo4j`、`myai-neo4j`。推荐在 Neo4j Compose 中采用以下 HTTPS 设置；证书目录包含 `https/private.key`、`https/public.crt` 和供健康检查使用的 `neo4j-root-ca.pem`，Neo4j 进程只需读取证书目录：
 
-配置 `KNOWLEDGE_NEO4J_READ_USER` 和 `KNOWLEDGE_NEO4J_READ_PASSWORD` 后开放图谱证据查询、混合检索的图谱通道及 MCP `query_graph`。查询用途用户名须与投影用途用户名不同，便于分别轮换及识别调用；**当前 Neo4j Community 没有角色/权限隔离，两个账号都具有管理员权限，查询用途账号并不是真正的数据库只读账号**。应用发出的图查询仍限制为固定只读语句，但不能代替数据库权限控制。该部署接受 Community 管理员权限，安全边界依赖强凭证、Neo4j TLS、仅 Docker 内网可达和 MyAI 应用层授权；若之后要求数据库侧读写隔离，应升级到提供角色/权限控制的版本。用配置过图谱抽取的知识库执行一次实体查询，核对返回来源可定位到当前版本，再用无库访问权的成员或 Token 验证应用层拒绝路径。
+```yaml
+ports:
+  # 仅宿主机本地 SSH 隧道可访问 HTTPS 管理页面，不公开到公网。
+  - "127.0.0.1:7473:7473"
+  # Bolt 仅供本机 SSH 隧道管理；容器内网仍可按网络策略访问。
+  - "127.0.0.1:7687:7687"
+environment:
+  # 关闭明文 HTTP，避免经公网或 Docker 网络发送未加密的凭证。
+  NEO4J_server_http_enabled: "false"
+  # 启用 Query API 所用 HTTPS 连接器。
+  NEO4J_server_https_enabled: "true"
+  # 启用 HTTPS 证书策略并指定证书子目录。
+  NEO4J_dbms_ssl_policy_https_enabled: "true"
+  NEO4J_dbms_ssl_policy_https_base__directory: "/ssl/https"
+  # 使用证书目录中的标准服务器私钥和证书文件名。
+  NEO4J_dbms_ssl_policy_https_private__key: "private.key"
+  NEO4J_dbms_ssl_policy_https_public__certificate: "public.crt"
+volumes:
+  # 证书私钥只挂载进 Neo4j，并以只读方式提供。
+  - ./neo4j/certificates:/ssl:ro
+```
+
+后端仅使用 `https://neo4j:7473` 访问 Query API，不连接宿主机映射端口。TLS 私钥、CA 私钥不得复制到后端；只将 CA 公钥证书放入后端部署目录的 `secrets/neo4j-root-ca.pem`，只读挂载只提供给 Go API，并将 `KNOWLEDGE_NEO4J_CA_FILE=/run/secrets/neo4j-root-ca.pem` 写入后端 `.env`。容器按 URL 主机名校验证书 SAN，不得关闭校验。
+
+配置图谱投影时，先在目标 Neo4j 数据库执行 [neo4j-constraints.cypher](neo4j-constraints.cypher)，再在后端 `.env` 中配置 `KNOWLEDGE_NEO4J_URL`、`KNOWLEDGE_NEO4J_DATABASE`、`KNOWLEDGE_NEO4J_WRITE_USER` 和 `KNOWLEDGE_NEO4J_WRITE_PASSWORD`。回环测试地址可使用 HTTP。图谱 Worker 需要正式 BM25 发布索引和空间凭证密钥环。`KNOWLEDGE_GRAPH_*_DAILY_*` 控制每 UTC 日的请求次数及待抽取原文 MiB。装配后可在“知识库设置 → 图谱抽取”绑定已有空间凭证，健康页会报告 Neo4j 探针和 `knowledge-graph` 队列。
+
+配置 `KNOWLEDGE_NEO4J_READ_USER` 和 `KNOWLEDGE_NEO4J_READ_PASSWORD` 后开放图谱证据查询、混合检索的图谱通道及 MCP `query_graph`。Neo4j Community 支持多个数据库用户，但没有角色级权限分离：每个用户都具有管理员权限。查询与投影可使用不同凭证以便区分用途、独立轮换和审计，但**查询凭证仍能修改/管理数据库，并不是真正的数据库只读凭证**。应用发出的图查询仍限制为固定只读语句，但不能代替数据库权限控制。该部署接受 Community 管理员权限，安全边界依赖强凭证、Neo4j TLS、仅 Docker 内网可达和 MyAI 应用层授权；若之后要求数据库侧读写隔离，应升级到提供角色/权限控制的版本。用配置过图谱抽取的知识库执行一次实体查询，核对返回来源可定位到当前版本，再用无库访问权的成员或 Token 验证应用层拒绝路径。
 
 ```bash
 # 后端入口健康检查。

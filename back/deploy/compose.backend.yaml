@@ -120,7 +120,7 @@ services:
       # Neo4j 投影用途凭证，仅传给 Go；整组不填则关闭图谱投影。
       KNOWLEDGE_NEO4J_WRITE_USER: ${KNOWLEDGE_NEO4J_WRITE_USER:-}
       KNOWLEDGE_NEO4J_WRITE_PASSWORD: ${KNOWLEDGE_NEO4J_WRITE_PASSWORD:-}
-      # 图谱查询用途的独立凭证，留空关闭读取；Community 下该账号仍具有管理员级权限。
+      # 图谱查询用途凭证，留空关闭读取；Community 单账号部署时与投影账号使用相同值。
       KNOWLEDGE_NEO4J_READ_USER: ${KNOWLEDGE_NEO4J_READ_USER:-}
       KNOWLEDGE_NEO4J_READ_PASSWORD: ${KNOWLEDGE_NEO4J_READ_PASSWORD:-}
       # 空间/库每天允许的模型调用数和原文体积，单位 MiB，以 UTC 为日界。

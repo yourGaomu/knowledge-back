@@ -33,7 +33,7 @@
 - `go test -count=1 -v ./internal/opensearch -run 'TestVectorLiveProvisioningAndProfileBinding|TestVectorLiveRecall'`：设置 `KNOWLEDGE_TEST_KNN_URL`（可选配对 `KNOWLEDGE_TEST_KNN_USER` / `KNOWLEDGE_TEST_KNN_PASSWORD`），使用启用 k-NN 的隔离 OpenSearch 2.19.3，验证正式向量 mapping 创建、Profile/UUID 绑定、Lucene 召回前过滤及修订号；只创建和清理合成索引。
 - `go test -count=1 -v ./internal/opensearch -run TestBM25LiveCJKAnalyzer`：设置 `KNOWLEDGE_TEST_OPENSEARCH_URL`（可选配对 Basic Auth），真实验证内置 CJK 分词对中文问句召回合成制度证据。
 - `go test -count=1 -v ./internal/ingest -run TestOpenSandboxLiveDefaultDeny`：仅在显式提供隔离 OpenSandbox 测试控制面、测试凭证和合成镜像时创建临时沙盒，验证直连公共 IPv4 被默认拒绝并清理沙盒；本轮因无 Docker/隔离控制面而跳过。
-- `go test -count=1 -v ./internal/graphsearch -run TestNeo4jLiveEvidence`：设置 `KNOWLEDGE_TEST_NEO4J_URL`、`KNOWLEDGE_TEST_NEO4J_DATABASE`、`KNOWLEDGE_TEST_NEO4J_USER`、`KNOWLEDGE_TEST_NEO4J_PASSWORD`，只使用隔离库和测试写账号。Neo4j Query API 需启用 HTTPS 或使用仅限回环的 HTTP。本次用 5.26.0 验证固定只读探针、一跳证据、空间/库/版本过滤及 Hub 上限；Community 下测试及生产账号均有管理员权限，不能把生产查询账号视为数据库只读账号。
+- `go test -count=1 -v ./internal/graphsearch -run TestNeo4jLiveEvidence`：设置 `KNOWLEDGE_TEST_NEO4J_URL`、`KNOWLEDGE_TEST_NEO4J_DATABASE`、`KNOWLEDGE_TEST_NEO4J_USER`、`KNOWLEDGE_TEST_NEO4J_PASSWORD`，只使用隔离库和测试账号。Neo4j Query API 需启用 HTTPS 或使用仅限回环的 HTTP。本次用 5.26.0 验证固定只读探针、一跳证据、空间/库/版本过滤及 Hub 上限；Community 虽可创建多个用户，但每个用户均有管理员权限，不能把应用查询通道视为数据库只读权限。
 - 向量索引接入生产前由运维按 `vec_chunks_<profile_hash>[_gN]` 建物理索引。映射 `_meta.profile_hash` 必须匹配完整 Profile，`vector` 字段采用 `knn_vector`、Lucene HNSW，数据库权威状态仍需核对索引 UUID 和切片修订号。图谱种子由调用方使用按库词典生成；`Dictionary` 共用名称与问句规范化，长词优先，跳过歧义和单字词。
 
 ## 尚待生产环境验收的边界
