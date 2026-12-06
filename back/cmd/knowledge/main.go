@@ -719,14 +719,19 @@ func newRedisTLSConfig(addr, serverName string) (*tls.Config, error) {
 }
 
 // configurePublisher 从运维配置解析一个物理 BM25 适配器；没有配置时不启用发布或检索。
+// 入参：ctx 为服务启动上下文，用于限制外部 OpenSearch 连接校验时间。
+// 出参：已绑定的 BM25 通道、运行报告读取函数；未配置时通道与报告函数为空，配置错误时返回安全错误。
 func configurePublisher(ctx context.Context) (retrieval.BM25Channel, func() []registry.Report, error) {
-	cfg, err := opensearchConnection()
+	// 1. 读取共享连接参数，并显式绑定运维指定的物理 BM25 索引。
+	cfg, err := bm25ConnectionFromEnv()
 	if err != nil {
 		return nil, nil, err
 	}
+	// 2. 连接、索引、账号和证书全部未配置时保持检索功能关闭。
 	if cfg.Endpoint == "" && cfg.Index == "" && cfg.Username == "" && cfg.Password == "" && len(cfg.CACertPEM) == 0 {
 		return nil, nil, nil
 	}
+	// 3. 通过通道工厂执行连接和索引身份校验；失败时不启用部分检索能力。
 	factories, err := retrieval.NewChannelFactories()
 	if err != nil {
 		return nil, nil, err
@@ -735,6 +740,20 @@ func configurePublisher(ctx context.Context) (retrieval.BM25Channel, func() []re
 	defer cancel()
 	sink, err := factories.BM25.Build(connect, retrieval.BM25OpenSearch, cfg)
 	return sink, factories.BM25.Reports, err
+}
+
+// bm25ConnectionFromEnv 读取 BM25 物理索引名及共享 OpenSearch 连接参数。
+// 入参：无；索引名、连接地址、认证信息与可选 CA 路径来自部署环境变量。
+// 出参：包含明确 BM25 索引名的连接配置；CA 不可读或大小无效时返回安全错误。
+func bm25ConnectionFromEnv() (opensearch.Config, error) {
+	// 1. 复用 TLS、认证和 CA 校验逻辑，避免 BM25 与向量适配器的连接安全设置分叉。
+	cfg, err := opensearchConnection()
+	if err != nil {
+		return opensearch.Config{}, err
+	}
+	// 2. 单独设置 BM25 物理索引；向量适配器会按向量 Profile 绑定自己的索引。
+	cfg.Index = strings.TrimSpace(os.Getenv("KNOWLEDGE_OPENSEARCH_BM25_INDEX"))
+	return cfg, nil
 }
 
 // configureVector 根据启动上下文、共享工厂、部署级 Profile 和模型端口校验并返回物理索引，不创建索引。

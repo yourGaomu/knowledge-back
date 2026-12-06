@@ -77,6 +77,26 @@ func TestOpenSearchConnectionLoadsMountedCA(t *testing.T) {
 	}
 }
 
+// TestBM25ConnectionFromEnvIncludesConfiguredIndex 验证 BM25 连接配置包含指定物理索引名。
+func TestBM25ConnectionFromEnvIncludesConfiguredIndex(t *testing.T) {
+	// 1. 设置隔离的部署参数；该测试只构造配置，不访问真实 OpenSearch。
+	t.Setenv("KNOWLEDGE_OPENSEARCH_URL", "https://search.example.test:9200")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_BM25_INDEX", "bm25_chunks_cjk_v1_g1")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_USER", "knowledge_runtime")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_PASSWORD", "test-only-password")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_CA_FILE", "")
+
+	// 2. 调用生产使用的配置装配函数，验证索引名不会在工厂构造前丢失。
+	config, err := bm25ConnectionFromEnv()
+	if err != nil {
+		t.Fatalf("读取 BM25 OpenSearch 配置失败: %v", err)
+	}
+	// 3. 核对索引、连接地址和认证账号均按部署配置保留。
+	if config.Index != "bm25_chunks_cjk_v1_g1" || config.Endpoint != "https://search.example.test:9200" || config.Username != "knowledge_runtime" {
+		t.Fatalf("BM25 OpenSearch 配置不完整: index=%q endpoint=%q user=%q", config.Index, config.Endpoint, config.Username)
+	}
+}
+
 func TestCredentialVaultFromEnvAllowsDisabledAndLoadsConfiguredKeyring(t *testing.T) {
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEK_CURRENT", "")
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON", "")
