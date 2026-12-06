@@ -98,6 +98,7 @@
 - [x] GitHub Actions 已配置临时 PostgreSQL、Redis 和 OpenSearch 2.19.3 服务，并向测试注入隔离 DSN，使审计/MCP/发布及 BM25/k-NN live 集成测试进入镜像发布前的测试门禁。
 - [x] Neo4j 5.26.22 Community、HTTP Query API 就绪检查及 PostgreSQL/Redis/OpenSearch live 服务已进入后端发布工作流。2026-12-05 对 `b97ca91d738592c8f9ed37a238c57b6e18779ec4` 的 GitHub Actions 运行 `47556372586` 中，后端测试、API 镜像和 Parser 镜像三个 Job 均为 success。
 - [x] 2026-12-06 推送 `5602008185b4dec6bf72e5ade6210f7face6af4b` 后，GitHub Actions 运行 `47619949413` 的后端测试、API 镜像和 Parser 镜像 Job 均为 success。测试 Job 配置隔离 PostgreSQL DSN 并运行 `go test ./...`，因此新增 REST 拒绝及 Embedding 用量 PostgreSQL 集成测试未因缺少 DSN 跳过；成功构建并发布本提交的后端 API 与 Parser 镜像。此结果不覆盖隔离 OpenSandbox live 执行/出站、服务器动态端口公网隔离、真实 Embedding Provider 请求及对象存储分片上传联调。
+- [x] GitHub Actions 发布工作流已升级到支持 Node 24 的当前主版本 Action；2026-12-06 对 `98c599a352074ca2cf1e663e7a31333b38912cb5` 的运行 `47620968990` 全流程 Success，后端测试、API 镜像和 Parser 镜像均完成，验证更新后的工作流仍可运行。
 - [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及对象存储分片上传联调。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
 - [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
