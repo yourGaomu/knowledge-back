@@ -47,7 +47,8 @@
 - [ ] 2026-12-06 对现有服务器的只读检查确认：OpenSandbox 1.1.0 API 宿主端口只绑定回环，但宿主机 `iptables` INPUT 默认 ACCEPT、UFW 未安装，Docker `DOCKER-USER` 未见 40000–60000 拒绝规则；云侧防火墙未核实。此前的实际 OpenSandbox 1.1.0 动态端口暴露风险在完成 1.2.1 升级并从公网/后端容器双向验证前仍未消除。不得把尚未部署的 `publish_host` 配置视为生效。
 - [x] 管理端和 MCP 共用治理授权、检索 Service、来源读取与权威 PostgreSQL 回查。
 - [x] 使用隔离 PostgreSQL、Redis 与 OpenSearch 2.19.3 验收 BM25/CJK 查询、向量物理索引创建/Profile 绑定/k-NN 过滤、发布刷新、撤权/快照重查以及 Streamable HTTP MCP 范围、调用审计与撤权。
-- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI。2026-12-06 对 `d317b8bdfe8900b1273b7b8f48cb37706e460f4e` 的 GitHub Actions 运行 `47629853080` 全流程成功：临时 PostgreSQL、S3 兼容服务及 OpenSandbox 1.2.1 均实际启动；`TestOpenSandboxLiveDefaultDeny` 与 `TestOpenSandboxLiveParserRoundTrip` 必须无 SKIP 并通过，前者核验 egress sidecar 所有动态端口只绑定 Docker Gateway 以及 IPv4/IPv6 直连公网失败，后者验收 Markdown 文件往返和 PDF 页图渲染。真实 Embedding Key、服务器升级到 1.2.1 后的 Docker Gateway 端口绑定/公网不可达、沙盒运行时出站隔离及服务器解析健康仍需部署级验收。
+- [x] 2026-12-06 对 `d317b8bdfe8900b1273b7b8f48cb37706e460f4e` 的 GitHub Actions 运行 `47629853080` 全流程成功：临时 PostgreSQL、S3 兼容服务及 OpenSandbox 1.2.1 均实际启动；门禁逐项要求 `TestOpenSandboxLiveDefaultDeny`、`TestOpenSandboxLiveParserRoundTrip` 与三个关键 PostgreSQL/S3 测试有 PASS 且无 SKIP。OpenSandbox 用例核验 egress sidecar 动态端口绑定到 Docker Gateway、IPv4/IPv6 公网直连被拒绝，以及 Markdown 往返和 PDF 页图渲染。
+- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI。真实 Embedding Key、服务器升级到 1.2.1 后的 Docker Gateway 端口绑定/公网不可达、沙盒运行时出站隔离及服务器解析健康仍需部署级验收。
 
 ### M2：企业文档运维与模型配置
 
@@ -103,7 +104,7 @@
 - [x] GitHub Actions 发布工作流已升级到支持 Node 24 的当前主版本 Action；2026-12-06 对 `98c599a352074ca2cf1e663e7a31333b38912cb5` 的运行 `47620968990` 全流程 Success，后端测试、API 镜像和 Parser 镜像均完成，验证更新后的工作流仍可运行。
 - [x] 后端发布工作流加入隔离 RustFS 1.0.7 S3 兼容实例，并在 `go test ./...` 中启用正式分片上传集成测试。2026-12-06 对 `371d154` 的运行 `47621860800` 全流程成功，涵盖 PostgreSQL、上传会话 REST 与 S3 Multipart 分片写入/续传/完成链路；该结果不替代目标部署的 MinIO/S3 联测。
 - [x] 上传续传、REST 拒绝审计和 Embedding 用量审计三个关键 PostgreSQL 集成测试现在先以 `-count=1 -v` 单独运行；发布门禁明确要求每项都有 PASS 且无 SKIP。2026-12-06 对 `f50d81d` 的运行 `47622713070` 全流程成功，验证 no-skip 门禁以及 API/Parser 镜像发布。
-- [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及目标部署 MinIO/S3 联调。不以 Mock 代替未覆盖的关键安全验收。
+- [ ] 补齐服务器 OpenSandbox 1.2.1 升级及动态端口实际绑定/公网隔离、沙盒出站隔离和解析健康验收；另完成真实 Embedding Provider 请求及目标部署 MinIO/S3 联调。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
 - [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
 - [ ] 前端独立构建产物发布到现有 Nginx 静态目录；GA 验收后再执行服务器部署、迁移、健康检查、反向代理、TLS、回滚版本和数据备份核查。
