@@ -33,7 +33,7 @@
 - [x] 完成健康状态 API，检查已装配的 PostgreSQL、Redis/Asynq、对象存储、OpenSearch 和常驻解析器；对未装配的 Neo4j/重型解析返回未知，对连接失败和健康状态作区分。
 - [x] Neo4j 投影已接入健康探针，独立 Asynq 队列纳入积压诊断。
 - [x] 接通 OpenSandbox 重型解析后台健康探针：进程启动后立即运行合成 Markdown 往返，随后每 5 分钟执行一次；单次最长 45 秒。管理健康请求只读取脱敏缓存状态，不会同步创建沙盒；首轮未完成前显示 unknown，失败只记录固定事件与脱敏错误类型。
-- [ ] 在真实 OpenSandbox 部署镜像中验收后台探针成功状态、策略不可用降级、沙盒清理及健康页实际展示。
+- [ ] 生产 OpenSandbox 1.2.1 控制面及新版 Parser 已完成部署和实际解析验收；后台探针的成功状态、策略不可用降级与健康页前端展示仍需单独验收。
 
 ### M1：核心检索与正式 MCP
 
@@ -42,13 +42,13 @@
 - [x] 实现 BM25/向量独立召回、OpenSearch k-NN 内授权/版本过滤、权威库二次复核及固定 RRF；向量服务未配置或 Profile 不匹配时显式关闭/拒绝。
 - [x] 实现无状态 Streamable HTTP MCP、Bearer Token 实时认证、4 个只读工具、每次调用授权交集复核、速率/响应预算、调用审计与撤权即时生效。MCP 通过专用凭证查询进入限域只读上下文，REST 会话查询继续隔离 MCP 凭证。官方 SDK 与隔离 PostgreSQL 已验收初始化、列库与检索的授权、审计和撤销。
 - [x] OpenSandbox 解析策略由管理员可切换，临时沙盒不接入业务容器网络；API 请求固定默认拒绝出站，部署配置启用 `dns+nft` 并禁用沙盒 IPv6。
-- [x] 部署配置及 CI 已固定到 OpenSandbox 官方稳定 1.2.1；部署配置将沙盒执行端口绑定 Docker 默认 bridge Gateway（不是公网网卡），后端通过 host-gateway 访问。隔离 CI 已实查 egress sidecar 的 Docker HostIp 映射，并实测拒绝 IPv4/IPv6 公网出站及 Parser/PDF 解析往返；该配置尚未应用到生产服务器。
-- [ ] OpenSandbox `release-1.1.0` 当前仍将动态执行端口发布到 `0.0.0.0`。部署方案与 Go SDK 已升级至官方稳定 `release-1.2.1`；其 `publish_host` 绑定 Docker 默认 bridge Gateway（示例 `172.17.0.1`），后端和沙盒控制面用 `host.docker.internal` 访问。目标服务器须在维护窗口升级、确认实际 Gateway，并验证临时端口没有绑定公网网卡；额外的云侧拒绝规则作为纵深防护。
-- [ ] 2026-12-06 对现有服务器的只读检查确认：OpenSandbox 1.1.0 API 宿主端口只绑定回环，但宿主机 `iptables` INPUT 默认 ACCEPT、UFW 未安装，Docker `DOCKER-USER` 未见 40000–60000 拒绝规则；云侧防火墙未核实。此前的实际 OpenSandbox 1.1.0 动态端口暴露风险在完成 1.2.1 升级并从公网/后端容器双向验证前仍未消除。不得把尚未部署的 `publish_host` 配置视为生效。
+- [x] OpenSandbox 官方稳定 1.2.1 已部署；沙盒执行端口绑定生产 Docker 默认 bridge Gateway `172.17.0.1`，不绑定公网网卡；后端容器通过 `host.docker.internal` 访问，控制 API 仅发布在 `127.0.0.1:8090`。Docker 实际端口映射经生产 live 测试逐项核验。
+- [x] 生产切换前备份了双方 Compose/TOML/.env 及 OpenSandbox 命名卷归档；SQLite/WAL/SHM 迁移到 `/application/opensandbox/opensandbox-data/` 后完整性检查通过。升级后 OpenSandbox、API 与 Parser 健康检查均通过；生产 live 测试验证 IPv4/IPv6 公网直连被拒、Markdown 解析及 PDF 页图往返，并确认测试沙盒清理。
+- [ ] 云侧安全组/防火墙规则尚未核实；虽动态端口只绑定 Docker bridge 网关而非公网地址，仍需确认云侧 TCP/UDP `40000–60000` 拒绝规则作为纵深防护。
 - [x] 管理端和 MCP 共用治理授权、检索 Service、来源读取与权威 PostgreSQL 回查。
 - [x] 使用隔离 PostgreSQL、Redis 与 OpenSearch 2.19.3 验收 BM25/CJK 查询、向量物理索引创建/Profile 绑定/k-NN 过滤、发布刷新、撤权/快照重查以及 Streamable HTTP MCP 范围、调用审计与撤权。
 - [x] 2026-12-06 对 `d317b8bdfe8900b1273b7b8f48cb37706e460f4e` 的 GitHub Actions 运行 `47629853080` 全流程成功：临时 PostgreSQL、S3 兼容服务及 OpenSandbox 1.2.1 均实际启动；门禁逐项要求 `TestOpenSandboxLiveDefaultDeny`、`TestOpenSandboxLiveParserRoundTrip` 与三个关键 PostgreSQL/S3 测试有 PASS 且无 SKIP。OpenSandbox 用例核验 egress sidecar 动态端口绑定到 Docker Gateway、IPv4/IPv6 公网直连被拒绝，以及 Markdown 往返和 PDF 页图渲染。
-- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；本地无 Docker CLI。真实 Embedding Key、服务器升级到 1.2.1 后的 Docker Gateway 端口绑定/公网不可达、沙盒运行时出站隔离及服务器解析健康仍需部署级验收。
+- [ ] 独立 Embedding Provider 的真实请求及实际文档向量发布尚未联调；真实 Embedding Key 与供应商计量口径仍需验收。OpenSandbox 1.2.1 升级、动态端口绑定、沙盒 IPv4/IPv6 出站拒绝及实际解析已在生产验证；后台探针状态及健康页前端展示仍待确认。
 
 ### M2：企业文档运维与模型配置
 
@@ -69,7 +69,7 @@
 - [x] 接通文档逻辑删除。目标库有内容权限的 Owner/Admin 才能删除；事务内取消处理、释放去重资格并保留首发在途的索引清理目标。原件清理候选默认没有到期时间，即使收到旧任务也继续保留原件。
 - [ ] 依据独立保留策略开放永久清理，并验收真实对象存储清理与失败重试。
 - [x] 接通 PDF 页数与派生页预览。前端使用 `/preview/pdf` 和 `/preview/pdf/pages/{page}`，显示实际总页数及按需生成的 PNG，允许切换到 IR。隔离 PostgreSQL 和真实 Python gRPC/Poppler 已验证空白尾页、越界页、Viewer 预览与下载权限隔离，以及渲染期间撤权；前端已验证末页边界及 IR 切换。沙盒一次性命令已验收本地 Protobuf 回传。
-- [ ] 在真实 OpenSandbox 控制面上用新版 Parser 镜像验收 PDF 页图往返、后台健康探针和镜像启动，并验证正式镜像和对象存储。页图每次按请求读取原件，限制并发和图像大小，需在部署环境验证大文件的资源消耗。
+- [x] 生产 OpenSandbox 1.2.1 使用已发布的固定 SHA Parser 镜像完成 PDF 页图往返；API、Parser、OpenSandbox 容器健康，SQLite 迁移和回滚归档已核验。后台探针前端展示及大文件资源消耗仍需验收。
 - [x] 实现独立模型凭证信封加密/DEK 重包组件，启动时可从环境或只读 Compose Secret 文件装载版本化 KEK，且平台管理员运行配置只显示密钥环是否已装载；覆盖跨空间、端点、凭证 AAD 隔离及轮换/配置解析单测。
 - [x] 在隔离 PostgreSQL 验收平台端点目录的列表、登记、修改、空间范围及内网 CIDR 白名单。
 - [x] 接通空间自有凭证的 PostgreSQL 信封加密存储、端点版本授权、合成验证、轮换、吊销及审计。管理 API 和前端随 KEK 装载启用。隔离 PostgreSQL 已验证空间隔离、目的地址拒绝、轮换失败保留旧密钥、端点版本变更及吊销删除密文。
@@ -104,14 +104,16 @@
 - [x] GitHub Actions 发布工作流已升级到支持 Node 24 的当前主版本 Action；2026-12-06 对 `98c599a352074ca2cf1e663e7a31333b38912cb5` 的运行 `47620968990` 全流程 Success，后端测试、API 镜像和 Parser 镜像均完成，验证更新后的工作流仍可运行。
 - [x] 后端发布工作流加入隔离 RustFS 1.0.7 S3 兼容实例，并在 `go test ./...` 中启用正式分片上传集成测试。2026-12-06 对 `371d154` 的运行 `47621860800` 全流程成功，涵盖 PostgreSQL、上传会话 REST 与 S3 Multipart 分片写入/续传/完成链路；该结果不替代目标部署的 MinIO/S3 联测。
 - [x] 上传续传、REST 拒绝审计和 Embedding 用量审计三个关键 PostgreSQL 集成测试现在先以 `-count=1 -v` 单独运行；发布门禁明确要求每项都有 PASS 且无 SKIP。2026-12-06 对 `f50d81d` 的运行 `47622713070` 全流程成功，验证 no-skip 门禁以及 API/Parser 镜像发布。
-- [ ] 补齐服务器 OpenSandbox 1.2.1 升级及动态端口实际绑定/公网隔离、沙盒出站隔离和解析健康验收；另完成真实 Embedding Provider 请求及目标部署 MinIO/S3 联调。不以 Mock 代替未覆盖的关键安全验收。
+- [x] 生产 OpenSandbox 1.2.1、API 与 Parser 已部署；Compose 配置校验、容器健康、SQLite 迁移/备份及生产动态端口绑定和解析 live 测试均通过。API 镜像为 `sha256:341208b0a2e62b39c8d6e1a201b5bbe33660858da75043f0f34d635334cdd024`，Parser 镜像为 `sha256:8ca26004309d5367b6dd6badc081e31c7c1224e26976a277eb9ba26e0712d719`，OpenSandbox 1.2.1 镜像为 `sha256:07f9b39adb8cadf68357dd1b86367068210e960fc4cb50e11b75176387557ea7`。回滚备份位于 `/application/opensandbox/backups/20261206T093621Z/`。
+- [ ] 另完成真实 Embedding Provider 请求、目标部署 MinIO/S3 联调、后台健康页展示、云侧防火墙规则核验、大文件容量及正式回滚演练。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
-- [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
+- [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。CI 构建成功本身不代表 V1 GA；生产已按 live 验收通过的固定 SHA/digest 镜像完成后端与 OpenSandbox 升级。
 - [ ] 前端独立构建产物发布到现有 Nginx 静态目录；GA 验收后再执行服务器部署、迁移、健康检查、反向代理、TLS、回滚版本和数据备份核查。
-- [ ] 服务器只部署已验收的版本；迁移、健康检查、反向代理、TLS、回滚版本和数据备份均通过核查。
+- [x] 后端 API、Parser 与 OpenSandbox 均已部署对应通过 CI/live 验收的固定镜像；生产健康端点和 SQLite 完整性检查通过，迁移前 Compose/TOML/.env 与命名卷已备份。
+- [ ] 前端发布、整体迁移/回滚演练、Nginx/TLS 复核、备份恢复及容量验收仍未完成。
 
 ## 部署边界
 
 - 前端和后端继续保持独立目录/仓库边界；后端源码、迁移、部署和文档放在 `back/`，GitHub 要求的仓库级工作流文件例外；不得把 `front/` 嵌套仓库内容暂存进后端提交或覆盖前端。
 - 服务器现有 Nginx、TLS 证书和其他项目容器保持原状；最终部署只按确认后的变更范围更新 knowledge 前端和后端服务。
-- GitHub Actions 在 `main` 推送时会发布 CI 镜像到 GHCR；CI 成功不等于 GA。未完成 GA 门槛前不得替换线上服务，也不以回退能力开关的方式宣称完整上线。
+- GitHub Actions 在 `main` 推送时会发布 CI 镜像到 GHCR；CI 成功不等于 GA。只升级已通过对应 CI/live 验收并完成备份与健康检查的组件；未完成整体 GA 门槛前，不得宣称完整上线。
