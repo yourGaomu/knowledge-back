@@ -19,6 +19,22 @@ func (f rerankFixture) Rerank(ctx context.Context, query string, docs []string, 
 	return f(ctx, query, docs, limit)
 }
 
+type usageRerankFixture struct {
+	result []modelprovider.Reranked   // 合成供应商排序结果。
+	usage  *modelprovider.RerankUsage // 合成供应商明确报告的用量。
+	err    error                      // 合成供应商错误。
+}
+
+// Rerank 保持基础 Provider 接口可用，并返回合成排序结果。
+func (f usageRerankFixture) Rerank(context.Context, string, []string, int) ([]modelprovider.Reranked, error) {
+	return f.result, f.err
+}
+
+// RerankWithUsage 返回合成排序结果和用量，用于验证审计信息不会丢失。
+func (f usageRerankFixture) RerankWithUsage(context.Context, string, []string, int) ([]modelprovider.Reranked, *modelprovider.RerankUsage, error) {
+	return f.result, f.usage, f.err
+}
+
 func TestRerankRegistryPreservesAuthoritativeDataAndBoundsEgress(t *testing.T) {
 	r, err := NewRerankRegistry()
 	if err != nil {
@@ -142,6 +158,48 @@ func TestRerankStrategyNeverBypassesRecheck(t *testing.T) {
 		if err != nil || verified != 1 || res.Status != want || len(res.Matches) != 1 || res.Matches[0].Score != nil {
 			t.Fatalf("禁用或未配置模型时仍应复核并返回原排序：%v / %v", res.Status, err)
 		}
+	}
+}
+
+func TestRerankUsageSurvivesPostCallAuthorizationFailure(t *testing.T) {
+	r, err := NewRerankRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputTokens, searchUnits := int64(23), 1.5
+	usage := &modelprovider.RerankUsage{InputTokens: &inputTokens, SearchUnits: &searchUnits}
+	provider := usageRerankFixture{result: []modelprovider.Reranked{{Index: 1, Score: 0.9}, {Index: 0, Score: 0.1}}, usage: usage}
+	strategy, err := r.Build(t.Context(), RerankBoundModel, RerankConfig{Provider: provider, Window: 2, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	result, err := strategy.Rank(t.Context(), "制度", fixtureMatches(), 2, func(context.Context, []governance.SearchMatch) error {
+		checks++
+		if checks == 2 {
+			return governance.ErrForbidden
+		}
+		return nil
+	})
+	if !errors.Is(err, governance.ErrForbidden) || checks != 2 || result.Usage != usage {
+		t.Fatalf("发送后撤权不能丢失供应商用量或暴露结果：%+v / %v / checks=%d", result, err, checks)
+	}
+
+	engine, err := NewSearchRerankEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks = 0
+	searchResult, err := engine.Rank(t.Context(), governance.SearchRerankConfig{Provider: provider, Window: 2, Timeout: time.Second},
+		"制度", fixtureMatches(), 2, func(_ context.Context, _ []governance.SearchMatch) error {
+			checks++
+			if checks == 2 {
+				return governance.ErrForbidden
+			}
+			return nil
+		})
+	if !errors.Is(err, governance.ErrForbidden) || searchResult.Usage != usage {
+		t.Fatalf("应用层错误路径丢失供应商用量：%+v / %v", searchResult, err)
 	}
 }
 

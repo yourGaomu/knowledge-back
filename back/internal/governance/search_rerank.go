@@ -41,8 +41,9 @@ type SearchReranker interface {
 }
 
 type SearchRerankResult struct {
-	Matches []SearchMatch      // 权威融合候选或按同一组候选重新排列的结果。
-	Status  SearchRerankStatus // 稳定的脱敏执行状态。
+	Matches []SearchMatch              // 权威融合候选或按同一组候选重新排列的结果。
+	Status  SearchRerankStatus         // 稳定的脱敏执行状态。
+	Usage   *modelprovider.RerankUsage // 可选供应商用量，仅供调用审计，不进入检索响应。
 }
 
 // prepareSearchRerank 绑定当前单库配置；多库检索不会把不同库的正文交给某个库的模型。
@@ -220,7 +221,7 @@ func (s *SearchService) rankSearch(ctx context.Context, secret, requestID, query
 		SearchRerankConfig{Provider: provider, Timeout: time.Duration(settings.TimeoutMS) * time.Millisecond,
 			Window: window, MaxChars: settings.MaxChars}, query, matches, top, recheck)
 	if attempted.Load() || errors.Is(rankErr, modelprovider.ErrDenied) {
-		if err := s.auditSearchRerank(ctx, requestID, snapshot, binding, out.Status, rankErr, window, time.Since(started)); err != nil {
+		if err := s.auditSearchRerank(ctx, requestID, snapshot, binding, out.Status, rankErr, window, time.Since(started), out.Usage); err != nil {
 			original.Status = SearchRerankFailed
 			return original, recheck(ctx, original.Matches)
 		}
@@ -235,7 +236,7 @@ func (s *SearchService) rankSearch(ctx context.Context, secret, requestID, query
 	return out, recheck(ctx, out.Matches)
 }
 
-func (s *SearchService) auditSearchRerank(ctx context.Context, requestID string, snapshot searchRerankSnapshot, binding modelruntime.Binding, status SearchRerankStatus, rankErr error, count int, elapsed time.Duration) error {
+func (s *SearchService) auditSearchRerank(ctx context.Context, requestID string, snapshot searchRerankSnapshot, binding modelruntime.Binding, status SearchRerankStatus, rankErr error, count int, elapsed time.Duration, usage *modelprovider.RerankUsage) error {
 	// 1. 审计不保存查询、候选或模型响应。客户端断开后也尽力完成已发起调用的记录。
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
@@ -245,9 +246,38 @@ func (s *SearchService) auditSearchRerank(ctx context.Context, requestID string,
 	} else if errors.Is(rankErr, modelprovider.ErrDenied) || errors.Is(rankErr, ErrForbidden) || errors.Is(rankErr, ErrNotFound) {
 		outcome = "denied"
 	}
+	changes := rerankAuditDetails(binding, count, elapsed, usage)
 	return s.Auth.store.InWrite(ctx, func(tx Tx) error {
 		return tx.AuditKBResult(ctx, snapshot.caller, snapshot.space, binding.KBID, requestID, "kb.rerank.call", binding.KBID, outcome,
-			map[string]any{"endpoint_id": binding.EndpointID, "endpoint_version": binding.Version, "capability": "rerank",
-				"candidate_count": count, "latency_ms": elapsed.Milliseconds()})
+			changes)
 	})
+}
+
+// rerankAuditDetails 生成不含查询、候选正文或模型响应的重排审计细节。
+func rerankAuditDetails(binding modelruntime.Binding, count int, elapsed time.Duration, usage *modelprovider.RerankUsage) map[string]any {
+	changes := map[string]any{"endpoint_id": binding.EndpointID, "endpoint_version": binding.Version, "adapter": binding.Adapter, "capability": "rerank",
+		"candidate_count": count, "latency_ms": elapsed.Milliseconds(), "usage_reported": usage != nil}
+	if usage == nil {
+		return changes
+	}
+	// 1. 仅持久化供应商明确报告的数字；未知字段不推算，也不写入敏感输入或输出。
+	if usage.InputTokens != nil {
+		changes["input_tokens"] = *usage.InputTokens
+	}
+	if usage.OutputTokens != nil {
+		changes["output_tokens"] = *usage.OutputTokens
+	}
+	if usage.TotalTokens != nil {
+		changes["total_tokens"] = *usage.TotalTokens
+	}
+	if usage.BilledInputTokens != nil {
+		changes["billed_input_tokens"] = *usage.BilledInputTokens
+	}
+	if usage.BilledOutputTokens != nil {
+		changes["billed_output_tokens"] = *usage.BilledOutputTokens
+	}
+	if usage.SearchUnits != nil {
+		changes["search_units"] = *usage.SearchUnits
+	}
+	return changes
 }

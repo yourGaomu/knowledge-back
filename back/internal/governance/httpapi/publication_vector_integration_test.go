@@ -78,7 +78,7 @@ func TestPostgresPerKBVectorPublishesAndRestoresWithFixedTarget(t *testing.T) {
 			if !loweredPolicy {
 				expect(t, call(f.h, "PUT", f.space+"/egress-policy", `{"external_enabled":false,"grants":[]}`, &f.owner, origin), 200, "")
 				loweredPolicy = true
-				_, err := provider.Embed(ctx, []string{chunks[0].Text})
+				_, err := modelprovider.GenerateEmbeddings(ctx, provider, []string{chunks[0].Text})
 				if !errors.Is(err, modelprovider.ErrDenied) {
 					t.Fatalf("撤销外发后仍可使用领取前创建的模型端口：%v", err)
 				}
@@ -121,6 +121,9 @@ func TestPostgresPerKBVectorPublishesAndRestoresWithFixedTarget(t *testing.T) {
 	// 2. 撤权时不推进正式发布序号，重试时仍持有原目标和批次。
 	run(attempt)
 	f.state(t, attempt, "pending", "index_unconfirmed", 1, 0, 0)
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_governance_audit
+	    WHERE action='kb.embedding.call' AND result='denied' AND space_id=? AND kb_id IS NULL
+	      AND changes->>'flow'='publication' AND changes->>'denied_embedding_calls'='1'`, scope.Space)
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_publications WHERE attempt_id=? AND vector_target=? AND vector_profile_hash=?`, attempt, job.ShadowTarget, job.ProfileHash)
 	approveEmbedding(t, f, input)
 	f.exec(t, `UPDATE knowledge_publications SET next_at=now()-interval '1 second' WHERE attempt_id=?`, attempt)

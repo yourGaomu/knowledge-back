@@ -130,6 +130,23 @@ func register(router *gin.Engine, s *governance.Service, origin string, logger *
 	// 2. 未实现的治理接口仍返回现有错误结构，且写请求仍经过相同的安全校验。
 	router.NoRoute(func(c *gin.Context) {
 		if httpserver.Within(c.Request.URL.Path, "/api/v1") {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+			defer cancel()
+			clientIP := ""
+			if host, _, err := net.SplitHostPort(strings.TrimSpace(c.Request.RemoteAddr)); err == nil && net.ParseIP(host) != nil {
+				clientIP = host
+			}
+			ctx = governance.WithAuditRequestMetadata(ctx, clientIP, c.Request.UserAgent(), httpserver.RequestID(ctx))
+			c.Request.Pattern = "/api/v1/*unmatched"
+			c.Request = c.Request.WithContext(ctx)
+			// 1. 未匹配路由也记录有限审计摘要；不读取或保存原始 URL 查询串及请求体。
+			defer h.auditHTTPFailure(c)
+			if bearer := bearerSecret(c.Request); bearer != "" && sessionCookieSecret(c.Request) == "" {
+				if identity, err := h.service.Identity(ctx, bearer); err == nil && identity.AuthMethod == governance.AuthMethodAPIToken {
+					ctx = governance.WithAuditIdentity(ctx, identity)
+					c.Request = c.Request.WithContext(ctx)
+				}
+			}
 			c.Header("Referrer-Policy", "no-referrer")
 			h.originGuard(c)
 			if !c.IsAborted() {
@@ -159,7 +176,11 @@ func (h *handler) scope(c *gin.Context) {
 	if host, _, err := net.SplitHostPort(strings.TrimSpace(c.Request.RemoteAddr)); err == nil && net.ParseIP(host) != nil {
 		clientIP = host
 	}
-	ctx = governance.WithAuditRequestMetadata(ctx, clientIP, c.Request.UserAgent())
+	ctx = governance.WithAuditRequestMetadata(ctx, clientIP, c.Request.UserAgent(), httpserver.RequestID(ctx))
+	ctx = governance.WithAuditRequestScope(ctx, c.Param("space"), c.Param("kb"))
+	c.Request = c.Request.WithContext(ctx)
+	// 1. 在响应完成后统一审计本路由的 HTTP 错误；不读取或记录请求体。
+	defer h.auditHTTPFailure(c)
 	// 1. Bearer 管理 Token 在请求入口解析并绑定审计主体；Cookie 与 Bearer 并存时拒绝歧义身份。
 	bearer := bearerSecret(c.Request)
 	if c.Request.URL.Path != "/api/v1/auth/login" && governance.IsAPITokenSecret(sessionCookieSecret(c.Request)) {
@@ -180,10 +201,51 @@ func (h *handler) scope(c *gin.Context) {
 			return
 		}
 		ctx = governance.WithAuditIdentity(ctx, identity)
+		c.Request = c.Request.WithContext(ctx)
 	}
-	c.Request = c.Request.WithContext(ctx)
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Next()
+}
+
+// auditHTTPFailure 将已认证请求的失败/拒绝保存到治理审计；匿名请求不伪造操作者身份。
+func (h *handler) auditHTTPFailure(c *gin.Context) {
+	status := c.Writer.Status()
+	if status < http.StatusBadRequest || status > 599 || h.service == nil {
+		return
+	}
+	r := c.Request
+	ctx := context.WithoutCancel(r.Context())
+	metadata := governance.AuditMetadataFromContext(ctx)
+	if metadata.ActorID == "" {
+		// 1. 浏览器会话在路由用例中核权；仅在失败后补查一次有效身份。
+		secret := sessionCookieSecret(r)
+		if secret == "" {
+			// Bearer 鉴权已在 scope 前段执行；无 ActorID 即为无效/缺失凭证。
+			return
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		identity, err := h.service.Identity(lookupCtx, secret)
+		cancel()
+		if err != nil {
+			return
+		}
+		ctx = governance.WithAuditIdentity(ctx, identity)
+	}
+	metadata = governance.AuditMetadataFromContext(ctx)
+	if metadata.ActorID == "" {
+		return
+	}
+	route := c.FullPath()
+	if route == "" {
+		route = r.Pattern
+	}
+	// 2. 持久化只含受限路由模板、方法、状态和已验证资源范围的失败摘要。
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := h.service.RecordHTTPFailure(ctx, metadata.ActorID, r.Method, route, status); err != nil {
+		h.logger.Warn("REST 失败审计未确认", "event", "governance.http_failure_audit_failed",
+			"request_id", requestID(r), "route_pattern", route, "status", status, "cause_type", fmt.Sprintf("%T", err))
+	}
 }
 
 // originGuard 拒绝跨源浏览器写请求；无 Origin 的服务端 Bearer 请求由 Token 鉴权保护。

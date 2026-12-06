@@ -140,6 +140,9 @@ func (w PublicationWorker) Handle(ctx context.Context, task *asynq.Task) error {
 	if writeErr == nil && vector != nil {
 		writeErr = vector.WritePublication(vectorCtx, step.version, step.plan.Seq, step.chunks)
 	}
+	if auditErr := recordEmbeddingUsageAudit(vectorCtx, writeErr); auditErr != nil {
+		writeErr = errors.Join(writeErr, auditErr)
+	}
 	cancel()
 	if writeErr != nil {
 		w.logFailure("索引批次未确认", job.ID, step.requestID, "index_unconfirmed", writeErr)
@@ -415,10 +418,12 @@ func (w PublicationWorker) publicationVector(ctx context.Context, step publicati
 		if w.Vector == nil || p.VectorTarget != w.Vector.Destination() || p.VectorProfileHash != w.Vector.ProfileHash() {
 			return ctx, nil, ErrVectorUnavailable
 		}
+		ctx = WithAuditRequestID(ctx, p.RequestID)
+		ctx, _ = withEmbeddingUsageAudit(ctx, w.Auth, nil, p.Scope.Space, []string{p.Scope.KB}, modelruntime.Binding{}, p.VectorProfileHash, "publication")
 		return ctx, w.Vector, nil
 	}
 	// 1. 在真正外发前核对任务租约、签发人权限及即将发送的切片快照。
-	call := vectorWriteCall{auth: w.Auth, scope: p.Scope, active: *step.active, check: func(ctx context.Context, r KBReader) error {
+	call := vectorWriteCall{auth: w.Auth, scope: p.Scope, active: *step.active, requestID: p.RequestID, flow: "publication", check: func(ctx context.Context, r KBReader) error {
 		current, err := r.LoadPublication(ctx, p.AttemptID)
 		if err != nil {
 			return err

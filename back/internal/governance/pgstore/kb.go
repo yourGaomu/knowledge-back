@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -205,4 +206,49 @@ func (t txStore) AuditKBResult(ctx context.Context, actor, space, kb, requestID,
 	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit(actor_id,actor_ref,actor_type,actor_name,space_id,kb_id,request_id,action,target_id,resource_type,result,ip,user_agent,changes)
 	    VALUES(?,?,?,NULLIF(?,''),?,?,?,?,?,?,?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`, actor, ref, actorType, actorName, space, kb,
 		requestID, action, target, governance.AuditResourceType(action), result, metadata.IP, metadata.UserAgent, string(body)).Error
+}
+
+// AuditEmbeddingCall 以空间范围写入向量模型调用及用量，知识库范围存入脱敏数组。
+func (t txStore) AuditEmbeddingCall(ctx context.Context, actor, space, requestID, outcome string, kbIDs []string, details map[string]any) error {
+	metadata := governance.AuditMetadataFromContext(ctx)
+	if requestID == "" {
+		requestID = metadata.RequestID
+	}
+	changes := make(map[string]any, len(details)+1)
+	for key, value := range details {
+		changes[key] = value
+	}
+	changes["kb_ids"] = slices.Clone(kbIDs)
+	body, err := json.Marshal(changes)
+	if err != nil {
+		return err
+	}
+	var actorID any
+	actorType, actorRef, actorName := "system", "embedding_worker", ""
+	if actor != "" {
+		actorID = actor
+		actorRef, actorType, actorName = auditActor(metadata, actor)
+	}
+	return t.db.WithContext(ctx).Exec(`INSERT INTO knowledge_governance_audit
+	    (actor_id,actor_ref,actor_type,actor_name,space_id,kb_id,request_id,action,target_id,resource_type,result,ip,user_agent,changes)
+	    VALUES(?,?,?,NULLIF(?,''),?,NULLIF(?,'')::uuid,NULLIF(?,'')::uuid,'kb.embedding.call',NULL,'knowledge_base',?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`,
+		actorID, actorRef, actorType, actorName, space, "", requestID, outcome, metadata.IP, metadata.UserAgent, string(body)).Error
+}
+
+// AuditHTTPFailure 保存已认证 REST 失败/拒绝，仅写入路由模板和响应状态等脱敏摘要。
+func (t txStore) AuditHTTPFailure(ctx context.Context, actor, requestID, action, method, route string, status int, outcome string, scope governance.AuditRequestMetadata) error {
+	ref, actorType, actorName := auditActor(scope, actor)
+	body, err := json.Marshal(map[string]any{"method": method, "route": route, "status": status})
+	if err != nil {
+		return err
+	}
+	db := t.db.WithContext(ctx)
+	return db.Exec(`INSERT INTO knowledge_governance_audit
+	    (actor_id,actor_ref,actor_type,actor_name,space_id,kb_id,request_id,action,target_id,resource_type,result,ip,user_agent,changes)
+	    VALUES(?,?,?,NULLIF(?,''),
+	      (SELECT id FROM knowledge_spaces WHERE id=NULLIF(?,'')::uuid),
+	      (SELECT id FROM knowledge_bases WHERE space_id=NULLIF(?,'')::uuid AND id=NULLIF(?,'')::uuid),
+	      NULLIF(?,'')::uuid,?,NULL,'api_request',?,NULLIF(?,'')::inet,NULLIF(?,''),?::jsonb)`,
+		actor, ref, actorType, actorName, scope.SpaceID, scope.SpaceID, scope.KBID, requestID, action, outcome,
+		scope.IP, scope.UserAgent, string(body)).Error
 }

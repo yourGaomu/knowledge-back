@@ -295,6 +295,10 @@ type Tx interface {
 	AuditKB(ctx context.Context, actor, space, kb, requestID, action, target string, changes map[string]any) error
 	// AuditKBResult 记录成功、失败或拒绝的知识库模型调用及脱敏摘要。
 	AuditKBResult(ctx context.Context, actor, space, kb, requestID, action, target, result string, changes map[string]any) error
+	// AuditEmbeddingCall 记录一次可覆盖多个授权知识库的 Embedding 操作及已报告用量，不保存正文或向量。
+	AuditEmbeddingCall(ctx context.Context, actor, space, requestID, outcome string, kbIDs []string, details map[string]any) error
+	// AuditHTTPFailure 记录已认证操作者的 REST 失败/拒绝，不保存请求体；不存在或越空间的路由资源作为空范围处理。
+	AuditHTTPFailure(ctx context.Context, actor, requestID, action, method, route string, status int, outcome string, scope AuditRequestMetadata) error
 	// AuditMCPCall 在确认 Token 状态后记录只读工具执行结果和不含正文的摘要。
 	AuditMCPCall(ctx context.Context, token MCPToken, requestID, tool, kb, result, ip, userAgent string, details map[string]any) error
 	// Bootstrap inserts the trusted first administrator only when no accounts exist.

@@ -19,15 +19,19 @@ type auditRequestMetadataKey struct{}
 
 // AuditRequestMetadata 描述请求边界可安全记录的客户端元数据。
 type AuditRequestMetadata struct {
+	RequestID string // 服务端生成的请求关联 UUID；非 HTTP/MCP 请求时为空。
+	ActorID   string // 经身份校验的账号 UUID；匿名或无效凭证时为空。
 	IP        string // 经 RemoteAddr 校验的客户端 IP；不能直接信任转发头。
 	UserAgent string // 移除控制字符且限制为 512 字节的客户端标识。
 	ActorType string // 可选认证主体类型；浏览器会话留空并按 user 记录。
 	ActorRef  string // API Token 认证时使用 Token UUID，不是密钥或摘要。
 	ActorName string // API Token 名称的安全审计快照，不包含凭证内容。
+	SpaceID   string // 路由中的空间 UUID；写入前由存储层确认资源存在。
+	KBID      string // 路由中的知识库 UUID；写入前按空间确认归属。
 }
 
 // WithAuditRequestMetadata 将已清理的 HTTP 来源信息放入当前请求上下文。
-func WithAuditRequestMetadata(ctx context.Context, ip, userAgent string) context.Context {
+func WithAuditRequestMetadata(ctx context.Context, ip, userAgent string, requestIDs ...string) context.Context {
 	if net.ParseIP(ip) == nil {
 		ip = ""
 	}
@@ -38,7 +42,35 @@ func WithAuditRequestMetadata(ctx context.Context, ip, userAgent string) context
 		}
 		clean.WriteRune(r)
 	}
-	return context.WithValue(ctx, auditRequestMetadataKey{}, AuditRequestMetadata{IP: ip, UserAgent: clean.String()})
+	metadata := AuditRequestMetadata{IP: ip, UserAgent: clean.String()}
+	if len(requestIDs) > 0 && kbUUID(strings.ToLower(requestIDs[0])) {
+		metadata.RequestID = strings.ToLower(requestIDs[0])
+	}
+	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
+}
+
+// WithAuditRequestID 将服务端生成的有效请求 UUID 关联到当前业务上下文。
+func WithAuditRequestID(ctx context.Context, requestID string) context.Context {
+	metadata := AuditMetadataFromContext(ctx)
+	requestID = strings.ToLower(strings.TrimSpace(requestID))
+	if kbUUID(requestID) {
+		metadata.RequestID = requestID
+	}
+	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
+}
+
+// WithAuditRequestScope 记录路由提供的空间/知识库 UUID，存储时仍需核验其真实归属。
+func WithAuditRequestScope(ctx context.Context, spaceID, kbID string) context.Context {
+	metadata := AuditMetadataFromContext(ctx)
+	metadata.SpaceID, metadata.KBID = "", ""
+	spaceID, kbID = strings.ToLower(strings.TrimSpace(spaceID)), strings.ToLower(strings.TrimSpace(kbID))
+	if kbUUID(spaceID) {
+		metadata.SpaceID = spaceID
+	}
+	if kbUUID(kbID) {
+		metadata.KBID = kbID
+	}
+	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
 }
 
 // AuditMetadataFromContext 返回已验证元数据；非 HTTP/Worker 调用返回空值。
@@ -49,11 +81,25 @@ func AuditMetadataFromContext(ctx context.Context) AuditRequestMetadata {
 
 // WithAuditIdentity 将已通过权威会话查询的 API Token 身份写入当前请求审计元数据。
 func WithAuditIdentity(ctx context.Context, identity Identity) context.Context {
-	if identity.AuthMethod != AuthMethodAPIToken || identity.APITokenID == "" {
+	if !kbUUID(identity.User.ID) {
 		return ctx
 	}
 	metadata := AuditMetadataFromContext(ctx)
-	metadata.ActorType, metadata.ActorRef, metadata.ActorName = "api_token", identity.APITokenID, identity.APITokenName
+	metadata.ActorID = identity.User.ID
+	if identity.AuthMethod == AuthMethodAPIToken && identity.APITokenID != "" {
+		metadata.ActorType, metadata.ActorRef, metadata.ActorName = "api_token", identity.APITokenID, identity.APITokenName
+	}
+	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
+}
+
+// WithAuditMCPIdentity 将已通过每次调用核权的 MCP Token 身份绑定到后续模型审计。
+func WithAuditMCPIdentity(ctx context.Context, token MCPToken) context.Context {
+	if token.ID == "" || token.Owner.ID == "" || token.Status != Active {
+		return ctx
+	}
+	metadata := AuditMetadataFromContext(ctx)
+	metadata.ActorID = token.Owner.ID
+	metadata.ActorType, metadata.ActorRef, metadata.ActorName = "mcp_token", token.ID, token.Name
 	return context.WithValue(ctx, auditRequestMetadataKey{}, metadata)
 }
 
@@ -119,6 +165,8 @@ type MCPCallStats struct {
 
 var auditActions = []AuditActionDef{
 	{Action: "account.update", Label: "账号设置变更", Group: "平台管理"},
+	{Action: "api.request.denied", Label: "REST 请求拒绝", Group: "安全事件"},
+	{Action: "api.request.failed", Label: "REST 请求失败", Group: "安全事件"},
 	{Action: "api_token.create", Label: "创建管理 API Token", Group: "个人安全"},
 	{Action: "api_token.revoke", Label: "撤销管理 API Token", Group: "个人安全"},
 	{Action: "batch.close", Label: "关闭批次", Group: "文档管理"},
@@ -149,6 +197,7 @@ var auditActions = []AuditActionDef{
 	{Action: "kb.embedding.rebuild.cancel", Label: "取消向量索引重建", Group: "知识库管理"},
 	{Action: "kb.embedding.rebuild.activate", Label: "切换向量索引", Group: "知识库管理"},
 	{Action: "kb.rerank.call", Label: "调用知识库重排模型", Group: "模型与外发"},
+	{Action: "kb.embedding.call", Label: "调用知识库向量模型", Group: "模型与外发"},
 	{Action: "kb.visibility.update", Label: "修改知识库可见性", Group: "知识库管理"},
 	{Action: "member.invite", Label: "邀请空间成员", Group: "成员管理"},
 	{Action: "member.invite.platform_admin", Label: "平台管理员邀请空间成员", Group: "成员管理"},
@@ -179,6 +228,25 @@ var auditActions = []AuditActionDef{
 // AuditActionDefinitions 返回稳定动作字典的副本，避免调用方修改全局契约。
 func AuditActionDefinitions() []AuditActionDef { return slices.Clone(auditActions) }
 
+// RecordHTTPFailure 记录已认证操作者遇到的 REST 拒绝或失败；匿名错误不从此用例写入用户审计。
+func (s *Service) RecordHTTPFailure(ctx context.Context, actor, method, route string, status int) error {
+	metadata := AuditMetadataFromContext(ctx)
+	if !kbUUID(actor) || metadata.ActorID != actor || !kbUUID(metadata.RequestID) || !validText(method, 12) || !validText(route, 256) ||
+		!strings.HasPrefix(route, "/api/v1/") || status < 400 || status > 599 {
+		return ErrValidation
+	}
+	var action, outcome string
+	switch status {
+	case 401, 403, 404, 429:
+		action, outcome = "api.request.denied", "denied"
+	default:
+		action, outcome = "api.request.failed", "failed"
+	}
+	return s.store.InWrite(ctx, func(tx Tx) error {
+		return tx.AuditHTTPFailure(ctx, actor, metadata.RequestID, action, method, route, status, outcome, metadata)
+	})
+}
+
 // AuditResourceType 将稳定动作编码映射到审计资源类别。
 func AuditResourceType(action string) string {
 	switch {
@@ -204,6 +272,8 @@ func AuditResourceType(action string) string {
 		return "mcp_token"
 	case strings.HasPrefix(action, "api_token."):
 		return "api_token"
+	case strings.HasPrefix(action, "api.request."):
+		return "api_request"
 	case strings.HasPrefix(action, "model.endpoint."):
 		return "model_endpoint"
 	case strings.HasPrefix(action, "model.credential."):

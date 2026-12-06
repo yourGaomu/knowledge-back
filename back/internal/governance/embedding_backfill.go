@@ -219,9 +219,15 @@ func (w *EmbeddingBackfillWorker) write(ctx context.Context, work *EmbeddingBack
 	version := batch.Version
 	seq := version.PublishedSeq
 	version.PublishedSeq, version.WriteEpoch = 0, epoch
+	ctx = WithAuditRequestID(ctx, work.Job.RequestID)
+	ctx, _ = withEmbeddingUsageAudit(ctx, w.auth, nil, work.Scope.Space, []string{work.Scope.KB}, binding, work.Job.ProfileHash, "embedding_rebuild")
 	ctx = context.WithValue(ctx, embeddingBackfillContextKey{}, call)
-	if err := index.WritePublication(ctx, version, seq, batch.Chunks); err != nil {
-		return "shadow_write_unconfirmed", err
+	writeErr := index.WritePublication(ctx, version, seq, batch.Chunks)
+	if auditErr := recordEmbeddingUsageAudit(ctx, writeErr); auditErr != nil {
+		return "model_audit_unconfirmed", errors.Join(writeErr, auditErr)
+	}
+	if writeErr != nil {
+		return "shadow_write_unconfirmed", writeErr
 	}
 	return "", nil
 }

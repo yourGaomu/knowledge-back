@@ -35,37 +35,67 @@ type embeddingRow struct {
 }
 
 type embeddingResponse struct {
-	Data []embeddingRow `json:"data"` // 每个输入必须恰好对应一条记录。
+	Data  []embeddingRow  `json:"data"`  // 每个输入必须恰好对应一条记录。
+	Usage json.RawMessage `json:"usage"` // 供应商可选的输入与总 Token 统计。
 }
 
-// Embed 返回与输入一一对应的向量，无效批次不会返回部分结果。
+// Embed 保持基础 Provider 契约不变，并忽略可选用量返回值。
 func (e embeddings) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
+	vectors, _, err := e.EmbedWithUsage(ctx, inputs)
+	return vectors, err
+}
+
+// EmbedWithUsage 返回与输入一一对应的向量及供应商明确报告的 Token 用量。
+// 入参为上下文及 UTF-8 文本批次；出参为对应向量、可选用量和脱敏错误。
+func (e embeddings) EmbedWithUsage(ctx context.Context, inputs []string) ([][]float32, *EmbeddingUsage, error) {
 	if !validBatch(inputs, 32) {
-		return nil, ErrInput
+		return nil, nil, ErrInput
 	}
 	var resp embeddingResponse
 	if err := e.cfg.Endpoint.PostJSON(ctx, EmbeddingsOperation, embeddingRequest{Model: e.cfg.Model, Input: inputs}, &resp); err != nil {
-		return nil, safeCallError(err)
+		return nil, nil, safeCallError(err)
 	}
+	usage := parseEmbeddingUsage(resp.Usage)
 	// 1. 按协议索引对齐输入，拒绝缺项、重复或维度不一致的批次。
 	if len(resp.Data) != len(inputs) {
-		return nil, ErrResponse
+		return nil, usage, ErrResponse
 	}
 	out := make([][]float32, len(inputs))
 	for _, row := range resp.Data {
 		if row.Index == nil || *row.Index < 0 || *row.Index >= len(out) || out[*row.Index] != nil || len(row.Vector) != e.cfg.Dimensions {
-			return nil, ErrResponse
+			return nil, usage, ErrResponse
 		}
 		vector := make([]float32, len(row.Vector))
 		for i, n := range row.Vector {
 			if n == nil || !finite(float64(*n)) {
-				return nil, ErrResponse
+				return nil, usage, ErrResponse
 			}
 			vector[i] = *n
 		}
 		out[*row.Index] = vector
 	}
-	return out, nil
+	return out, usage, nil
+}
+
+// parseEmbeddingUsage 读取供应商明确报告的 Embedding Token 字段，不从文本长度推测用量。
+func parseEmbeddingUsage(raw json.RawMessage) *EmbeddingUsage {
+	var fields struct {
+		InputTokens  *int64 `json:"input_tokens"`  // 部分供应商报告的输入 Token。
+		PromptTokens *int64 `json:"prompt_tokens"` // OpenAI-compatible 供应商报告的输入 Token。
+		TotalTokens  *int64 `json:"total_tokens"`  // 供应商报告的总 Token。
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	input := fields.InputTokens
+	if input == nil {
+		input = fields.PromptTokens
+	}
+	usage := &EmbeddingUsage{InputTokens: nonNegativeInt(input), TotalTokens: nonNegativeInt(fields.TotalTokens)}
+	if usage.InputTokens == nil && usage.TotalTokens == nil {
+		return nil
+	}
+	return usage
 }
 
 type reranking struct {
@@ -115,47 +145,59 @@ type rankingRow struct {
 }
 
 type rankingResponse struct {
-	Results []rankingRow `json:"results"` // 远端候选评分。
+	Results []rankingRow    `json:"results"` // 远端候选评分。
+	Meta    json.RawMessage `json:"meta"`    // Cohere 可选的供应商用量与计费信息。
 }
 
 type bailianResponse struct {
-	Output rankingResponse `json:"output"` // 百炼对结果的包装。
+	Output rankingResponse `json:"output"` // 百炼对候选评分结果的包装。
 	Code   string          `json:"code"`   // 百炼业务错误码，只检查是否非空。
+	Usage  json.RawMessage `json:"usage"`  // 百炼可选的供应商 Token 用量。
 }
 
-// Rerank 使用配置的供应商协议，返回输入候选位置和可比较的分数。
+// Rerank 使用配置的供应商协议，返回输入候选位置和可比较的分数；与旧接口保持兼容。
 func (r reranking) Rerank(ctx context.Context, query string, docs []string, top int) ([]Reranked, error) {
+	out, _, err := r.RerankWithUsage(ctx, query, docs, top)
+	return out, err
+}
+
+// RerankWithUsage 使用配置的供应商协议，返回候选位置、分数及可选的供应商原报用量。
+// 入参为上下文、查询、已核权候选和返回上限；出参为排序结果、用量快照和脱敏错误。
+func (r reranking) RerankWithUsage(ctx context.Context, query string, docs []string, top int) ([]Reranked, *RerankUsage, error) {
 	if top < 1 || top > len(docs) || !validText(query, 8192) || !validBatch(docs, 64) {
-		return nil, ErrInput
+		return nil, nil, ErrInput
 	}
 	input := rankingInput{Query: query, Documents: docs}
 	// 1. 只发送到所选协议端点；不同协议不自动回退或重新外发。
 	var rows []rankingRow
+	var usage *RerankUsage
 	if r.bailian {
 		var resp bailianResponse
 		if err := r.cfg.Endpoint.PostJSON(ctx, BailianOperation, bailianRequest{Model: r.cfg.Model, Input: input, Parameters: bailianParameters{TopN: top}}, &resp); err != nil {
-			return nil, safeCallError(err)
+			return nil, nil, safeCallError(err)
 		}
+		usage = parseRerankUsage(resp.Usage)
 		if resp.Code != "" {
-			return nil, ErrResponse
+			return nil, usage, ErrResponse
 		}
 		rows = resp.Output.Results
 	} else {
 		var resp rankingResponse
 		if err := r.cfg.Endpoint.PostJSON(ctx, CohereOperation, cohereRequest{Model: r.cfg.Model, rankingInput: input, TopN: top}, &resp); err != nil {
-			return nil, safeCallError(err)
+			return nil, nil, safeCallError(err)
 		}
+		usage = parseCohereRerankUsage(resp.Meta)
 		rows = resp.Results
 	}
 	// 2. 结果只使用输入索引，不使用模型回显的正文；同分保留输入优先级。
 	if len(rows) != top {
-		return nil, ErrResponse
+		return nil, usage, ErrResponse
 	}
 	out := make([]Reranked, 0, len(rows))
 	seen := make([]bool, len(docs))
 	for _, row := range rows {
 		if row.Index == nil || *row.Index < 0 || *row.Index >= len(docs) || seen[*row.Index] || row.Score == nil || !finite(*row.Score) {
-			return nil, ErrResponse
+			return nil, usage, ErrResponse
 		}
 		seen[*row.Index] = true
 		out = append(out, Reranked{Index: *row.Index, Score: *row.Score})
@@ -166,7 +208,89 @@ func (r reranking) Rerank(ctx context.Context, query string, docs []string, top 
 		}
 		return cmp.Compare(a.Index, b.Index)
 	})
-	return out, nil
+	return out, usage, nil
+}
+
+// parseCohereRerankUsage 只采集供应商明确报告的 Token 与计费单位，格式未知时返回 nil。
+func parseCohereRerankUsage(raw json.RawMessage) *RerankUsage {
+	var meta struct {
+		Tokens      json.RawMessage `json:"tokens"`       // Cohere 可选的 Token 统计。
+		BilledUnits json.RawMessage `json:"billed_units"` // Cohere 可选的计费明细。
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &meta) != nil {
+		return nil
+	}
+	usage := parseRerankUsage(meta.Tokens)
+	if usage == nil {
+		usage = &RerankUsage{}
+	}
+	var billed struct {
+		InputTokens  *int64   `json:"input_tokens"`  // 供应商报告的计费输入 Token。
+		OutputTokens *int64   `json:"output_tokens"` // 供应商报告的计费输出 Token。
+		SearchUnits  *float64 `json:"search_units"`  // 供应商报告的搜索计费单位。
+	}
+	if len(meta.BilledUnits) > 0 && json.Unmarshal(meta.BilledUnits, &billed) == nil {
+		usage.BilledInputTokens = nonNegativeInt(billed.InputTokens)
+		usage.BilledOutputTokens = nonNegativeInt(billed.OutputTokens)
+		usage.SearchUnits = nonNegativeFloat(billed.SearchUnits)
+	}
+	if emptyRerankUsage(usage) {
+		return nil
+	}
+	return usage
+}
+
+// parseRerankUsage 读取 DashScope 或通用 Token 字段；未知、负数或不合法字段不进入审计。
+func parseRerankUsage(raw json.RawMessage) *RerankUsage {
+	var fields struct {
+		InputTokens    *int64   `json:"input_tokens"`      // 供应商报告的输入 Token。
+		OutputTokens   *int64   `json:"output_tokens"`     // 供应商报告的输出 Token。
+		TotalTokens    *int64   `json:"total_tokens"`      // 供应商报告的总 Token。
+		PromptTokens   *int64   `json:"prompt_tokens"`     // OpenAI-compatible 供应商报告的输入 Token。
+		CompleteTokens *int64   `json:"completion_tokens"` // OpenAI-compatible 供应商报告的输出 Token。
+		SearchUnits    *float64 `json:"search_units"`      // 供应商报告的搜索计费单位。
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	input := fields.InputTokens
+	if input == nil {
+		input = fields.PromptTokens
+	}
+	output := fields.OutputTokens
+	if output == nil {
+		output = fields.CompleteTokens
+	}
+	usage := &RerankUsage{InputTokens: nonNegativeInt(input), OutputTokens: nonNegativeInt(output),
+		TotalTokens: nonNegativeInt(fields.TotalTokens), SearchUnits: nonNegativeFloat(fields.SearchUnits)}
+	if emptyRerankUsage(usage) {
+		return nil
+	}
+	return usage
+}
+
+// nonNegativeInt 复制非负供应商数值，避免把异常用量写入调用审计。
+func nonNegativeInt(value *int64) *int64 {
+	if value == nil || *value < 0 {
+		return nil
+	}
+	copy := *value
+	return &copy
+}
+
+// nonNegativeFloat 复制有限且非负的供应商计费数值。
+func nonNegativeFloat(value *float64) *float64 {
+	if value == nil || !finite(*value) || *value < 0 {
+		return nil
+	}
+	copy := *value
+	return &copy
+}
+
+// emptyRerankUsage 判断是否没有任何可核验的用量字段。
+func emptyRerankUsage(usage *RerankUsage) bool {
+	return usage == nil || (usage.InputTokens == nil && usage.OutputTokens == nil && usage.TotalTokens == nil &&
+		usage.BilledInputTokens == nil && usage.BilledOutputTokens == nil && usage.SearchUnits == nil)
 }
 
 type chatAdapter struct{ cfg Config }

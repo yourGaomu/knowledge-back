@@ -292,7 +292,7 @@ func (v *vectorIndex) writeRows(ctx context.Context, rows []Projection) error {
 	vectors := make([][]float32, len(rows))
 	for start := 0; start < len(texts); start += 32 {
 		end := min(start+32, len(texts))
-		batch, err := v.embedder.Embed(ctx, texts[start:end])
+		batch, err := modelprovider.GenerateEmbeddings(ctx, v.embedder, texts[start:end])
 		if err != nil || len(batch) != end-start {
 			if ctx.Err() != nil {
 				return ctx.Err()

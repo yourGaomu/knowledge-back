@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"myai-knowledge/internal/registry"
@@ -76,9 +77,153 @@ type EmbeddingProvider interface {
 	Embed(context.Context, []string) ([][]float32, error)
 }
 
+// EmbeddingUsage 保存 Embedding 供应商明确报告的 Token 字段；缺失字段不推算。
+type EmbeddingUsage struct {
+	InputTokens *int64 // 供应商报告的输入 Token 数；未知时为空。
+	TotalTokens *int64 // 供应商报告的总 Token 数；未知时为空。
+}
+
+// EmbeddingUsageProvider 是可选用量扩展；不实现它的 Provider 仍可通过基础 EmbeddingProvider 工作。
+type EmbeddingUsageProvider interface {
+	// EmbedWithUsage 生成向量并返回供应商原报用量；用量缺失不影响向量结果。
+	// 入参为上下文和有序文本批次；出参为对应向量、可选用量和脱敏错误。
+	EmbedWithUsage(context.Context, []string) ([][]float32, *EmbeddingUsage, error)
+}
+
+// EmbeddingUsageRecorder 接收每一次 Embedding Provider 调用的用量；usage 为空表示未获供应商用量。
+type EmbeddingUsageRecorder interface {
+	// RecordEmbeddingCall 记录单次 Provider 结果；实现应线程安全，不能保存文本或向量。
+	RecordEmbeddingCall(usage *EmbeddingUsage, callErr error)
+}
+
+// EmbeddingUsageSnapshot 是一次业务操作中多次 Provider 调用的用量汇总及字段覆盖数。
+type EmbeddingUsageSnapshot struct {
+	Calls              int   // 已执行的 Embedding Provider 调用数。
+	ReportedCalls      int   // 至少报告一个用量字段的调用数。
+	InputReportedCalls int   // 报告输入 Token 数的调用数。
+	TotalReportedCalls int   // 报告总 Token 数的调用数。
+	FailedCalls        int   // Provider 返回失败的调用数。
+	DeniedCalls        int   // Provider 被外发 Gate 拒绝的调用数。
+	InputTokens        int64 // 已报告输入 Token 数的合计；仅覆盖已报告调用。
+	TotalTokens        int64 // 已报告总 Token 数的合计；仅覆盖已报告调用。
+}
+
+// EmbeddingUsageLedger 并发汇总一次操作的模型用量，不保存输入文本或返回向量。
+type EmbeddingUsageLedger struct {
+	mu      sync.Mutex
+	summary EmbeddingUsageSnapshot
+}
+
+// NewEmbeddingUsageLedger 创建空用量账本。
+func NewEmbeddingUsageLedger() *EmbeddingUsageLedger { return &EmbeddingUsageLedger{} }
+
+// RecordEmbeddingCall 以锁保护地累加一次调用及供应商明确报告的用量字段。
+func (l *EmbeddingUsageLedger) RecordEmbeddingCall(usage *EmbeddingUsage, callErr error) {
+	if l == nil {
+		return
+	}
+	if errors.Is(callErr, ErrInput) || errors.Is(callErr, ErrConfig) {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.summary.Calls++
+	if callErr != nil {
+		l.summary.FailedCalls++
+	}
+	if errors.Is(callErr, ErrDenied) {
+		l.summary.DeniedCalls++
+	}
+	if usage == nil {
+		return
+	}
+	inputValid := usage.InputTokens != nil && *usage.InputTokens >= 0
+	totalValid := usage.TotalTokens != nil && *usage.TotalTokens >= 0
+	if inputValid || totalValid {
+		l.summary.ReportedCalls++
+	}
+	if inputValid {
+		l.summary.InputReportedCalls++
+		l.summary.InputTokens = addTokenTotal(l.summary.InputTokens, *usage.InputTokens)
+	}
+	if totalValid {
+		l.summary.TotalReportedCalls++
+		l.summary.TotalTokens = addTokenTotal(l.summary.TotalTokens, *usage.TotalTokens)
+	}
+}
+
+// addTokenTotal 饱和累加非负 Token 数，避免长任务或异常 Provider 造成整数溢出。
+func addTokenTotal(current, next int64) int64 {
+	max := int64(^uint64(0) >> 1)
+	if next > max-current {
+		return max
+	}
+	return current + next
+}
+
+// Snapshot 返回当前汇总的值副本，不暴露内部同步状态。
+func (l *EmbeddingUsageLedger) Snapshot() EmbeddingUsageSnapshot {
+	if l == nil {
+		return EmbeddingUsageSnapshot{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.summary
+}
+
+type embeddingUsageRecorderKey struct{}
+
+// WithEmbeddingUsageRecorder 将受信的内部用量记录器绑定到一次业务调用上下文。
+func WithEmbeddingUsageRecorder(ctx context.Context, recorder EmbeddingUsageRecorder) context.Context {
+	if recorder == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, embeddingUsageRecorderKey{}, recorder)
+}
+
+// GenerateEmbeddings 通过基础或可选扩展接口生成向量，并向当前受信记录器报告一次调用。
+// 入参为上下文、已绑定 Provider 和有序文本；出参为按输入顺序排列的向量及脱敏错误。
+func GenerateEmbeddings(ctx context.Context, provider EmbeddingProvider, inputs []string) ([][]float32, error) {
+	if provider == nil {
+		return nil, ErrConfig
+	}
+	if usageProvider, ok := provider.(EmbeddingUsageProvider); ok {
+		vectors, usage, err := usageProvider.EmbedWithUsage(ctx, inputs)
+		recordEmbeddingCall(ctx, usage, err)
+		return vectors, err
+	}
+	vectors, err := provider.Embed(ctx, inputs)
+	recordEmbeddingCall(ctx, nil, err)
+	return vectors, err
+}
+
+func recordEmbeddingCall(ctx context.Context, usage *EmbeddingUsage, callErr error) {
+	recorder, _ := ctx.Value(embeddingUsageRecorderKey{}).(EmbeddingUsageRecorder)
+	if recorder != nil {
+		recorder.RecordEmbeddingCall(usage, callErr)
+	}
+}
+
 type RerankProvider interface {
 	// Rerank 为已复核授权的候选重排，结果指向输入位置，不返回远端切片正文。
 	Rerank(context.Context, string, []string, int) ([]Reranked, error)
+}
+
+// RerankUsage 保存重排供应商明确返回的用量字段；未提供的字段保持 nil，不做推算。
+type RerankUsage struct {
+	InputTokens        *int64   // 供应商报告的输入 Token 数；未知时为空。
+	OutputTokens       *int64   // 供应商报告的输出 Token 数；未知时为空。
+	TotalTokens        *int64   // 供应商报告的总 Token 数；未知时为空。
+	BilledInputTokens  *int64   // 供应商报告的计费输入 Token 数；未知时为空。
+	BilledOutputTokens *int64   // 供应商报告的计费输出 Token 数；未知时为空。
+	SearchUnits        *float64 // 供应商报告的搜索计费单位；未知时为空。
+}
+
+// RerankUsageProvider 是可选的重排用量扩展；不实现它的旧适配器仍可通过 RerankProvider 工作。
+type RerankUsageProvider interface {
+	// RerankWithUsage 对已授权候选执行重排并返回供应商原报用量；用量缺失不影响排序结果。
+	// 入参为上下文、查询、候选正文和结果上限；出参为候选索引及分数、可选用量和脱敏错误。
+	RerankWithUsage(context.Context, string, []string, int) ([]Reranked, *RerankUsage, error)
 }
 
 type ChatProvider interface {

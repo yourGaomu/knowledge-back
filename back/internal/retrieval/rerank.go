@@ -49,8 +49,9 @@ type RankedMatch struct {
 }
 
 type RerankResult struct {
-	Matches []RankedMatch // 不超过请求上限的权威结果。
-	Status  RerankStatus  // 可公开的执行状态，不含依赖错误或正文。
+	Matches []RankedMatch              // 不超过请求上限的权威结果。
+	Status  RerankStatus               // 可公开的执行状态，不含依赖错误或正文。
+	Usage   *modelprovider.RerankUsage // 供应商明确报告的用量，仅供权威审计，不序列化给检索调用方。
 }
 
 type RerankStrategy interface {
@@ -106,10 +107,7 @@ func (e *SearchRerankEngine) Rank(ctx context.Context, cfg governance.SearchRera
 	if err != nil {
 		return governance.SearchRerankResult{}, err
 	}
-	result, err := strategy.Rank(ctx, query, matches, limit, Recheck(recheck))
-	if err != nil {
-		return governance.SearchRerankResult{}, err
-	}
+	result, rankErr := strategy.Rank(ctx, query, matches, limit, Recheck(recheck))
 	status := governance.SearchRerankFailed
 	switch result.Status {
 	case RerankApplied:
@@ -119,13 +117,13 @@ func (e *SearchRerankEngine) Rank(ctx context.Context, cfg governance.SearchRera
 	case RerankDisabled, RerankNoCandidates:
 		status = governance.SearchRerankSkipped
 	}
-	out := governance.SearchRerankResult{Status: status, Matches: make([]governance.SearchMatch, 0, len(result.Matches))}
+	out := governance.SearchRerankResult{Status: status, Usage: result.Usage, Matches: make([]governance.SearchMatch, 0, len(result.Matches))}
 	for _, item := range result.Matches {
 		match := item.Match
 		match.RerankScore = item.Score
 		out.Matches = append(out.Matches, match)
 	}
-	return out, nil
+	return out, rankErr
 }
 
 func buildRerank(_ context.Context, cfg RerankConfig, monitor *registry.Monitor) (RerankStrategy, error) {
@@ -213,14 +211,21 @@ func (s rerankStrategy) rankBound(ctx context.Context, query string, fused []gov
 		return RerankResult{}, err
 	}
 	bound, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
-	scores, err := s.cfg.Provider.Rerank(bound, query, texts, window)
+	var scores []modelprovider.Reranked
+	var usage *modelprovider.RerankUsage
+	var err error
+	if provider, ok := s.cfg.Provider.(modelprovider.RerankUsageProvider); ok {
+		scores, usage, err = provider.RerankWithUsage(bound, query, texts, window)
+	} else {
+		scores, err = s.cfg.Provider.Rerank(bound, query, texts, window)
+	}
 	deadline := bound.Err()
 	cancel()
 	if ctx.Err() != nil {
-		return RerankResult{}, ctx.Err()
+		return RerankResult{Usage: usage}, ctx.Err()
 	}
 	if errors.Is(err, modelprovider.ErrDenied) {
-		return RerankResult{}, modelprovider.ErrDenied
+		return RerankResult{Usage: usage}, modelprovider.ErrDenied
 	}
 
 	// 2. 只用远端候选索引关联原权威数据；异常时不调用其他模型或返回部分重排。
@@ -231,6 +236,7 @@ func (s rerankStrategy) rankBound(ctx context.Context, query string, fused []gov
 		status = RerankLimited
 	}
 	result := originalOrder(fused, limit, status)
+	result.Usage = usage
 	if err == nil && deadline == nil && validRerankScores(scores, window) {
 		result.Status = RerankApplied
 		for i, ranked := range scores[:min(window, len(result.Matches))] {
@@ -244,7 +250,7 @@ func (s rerankStrategy) rankBound(ctx context.Context, query string, fused []gov
 		visible = append(visible, match.Match)
 	}
 	if err := recheck(ctx, visible); err != nil {
-		return RerankResult{}, err
+		return RerankResult{Usage: usage}, err
 	}
 	return result, nil
 }

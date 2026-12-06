@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"slices"
 	"time"
 
 	"myai-knowledge/internal/credentialcrypt"
@@ -93,12 +94,23 @@ func groupVectorSearch(ids []string, snapshot searchScopeSnapshot, published map
 
 func (s *SearchService) recallVectorGroup(ctx context.Context, secret, space, query string, excluded []string, group vectorRecallGroup, filters SearchFilters, limit int) ([]SearchCandidate, error) {
 	// 1. 发起模型调用前重验组内知识库资格、模型和发布快照，空库在分组阶段已排除。
-	call := vectorSearchCall{service: s, secret: secret, space: space, group: group}
+	caller := ""
+	call := vectorSearchCall{service: s, secret: secret, space: space, group: group, caller: &caller}
 	index := s.Vector
 	binding, _, err := call.verify(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
+	kbIDs := make([]string, 0, len(group.sequence))
+	for id := range group.sequence {
+		kbIDs = append(kbIDs, id)
+	}
+	slices.Sort(kbIDs)
+	auditBinding := binding
+	if auditBinding.Adapter == "" {
+		auditBinding.Adapter, auditBinding.Model = group.profile.Provider, group.profile.Model
+	}
+	ctx, _ = withEmbeddingUsageAudit(ctx, s.Auth, &caller, space, kbIDs, auditBinding, group.key.hash, "search")
 	if group.key.model != (KBModelBinding{}) {
 		provider, err := s.Auth.kbModelRuntime.Embedding(ctx, binding)
 		if err != nil {
@@ -125,8 +137,11 @@ func (s *SearchService) recallVectorGroup(ctx context.Context, secret, space, qu
 	if err != nil && ctx.Err() == nil {
 		// 3. 模型适配器只返回稳定错误。查询失败时复核源状态，识别权限变化或需重新召回的切换。
 		if _, _, verifyErr := call.verify(ctx, nil); verifyErr != nil {
-			return nil, verifyErr
+			err = verifyErr
 		}
+	}
+	if auditErr := recordEmbeddingUsageAudit(ctx, err); auditErr != nil {
+		return nil, ErrSearchUnavailable
 	}
 	return hits, err
 }
@@ -138,6 +153,7 @@ type vectorSearchCall struct {
 	secret  string            // 当前有效会话凭证或 MCP Token，不作为模型密钥。
 	space   string            // 当前检索的空间 UUID。
 	group   vectorRecallGroup // 本组应在实际出站前仍生效的库及绑定。
+	caller  *string           // 权威身份快照，只用于知识库模型调用审计。
 }
 
 type kbModelGate struct{}
@@ -168,6 +184,9 @@ func (kbModelGate) Authorize(ctx context.Context, binding modelruntime.Binding, 
 
 func (c vectorSearchCall) verify(ctx context.Context, expected *modelruntime.Binding) (binding modelruntime.Binding, key string, err error) {
 	err = c.service.Auth.kbRead(ctx, c.secret, c.space, func(r KBReader, actor User, member Membership) error {
+		if c.caller != nil {
+			*c.caller = actor.ID
+		}
 		// 1. 模型外发前重查组内每个库的当前可见权限、发布序号及实际物理代次。
 		for id, prior := range c.group.bindings {
 			kb, err := scopedKB(ctx, r, c.space, id, actor.ID, member.Role, false)

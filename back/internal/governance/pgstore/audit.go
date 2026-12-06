@@ -11,8 +11,8 @@ import (
 
 // auditActor 将请求内已认证的 Token 身份映射到审计主体；普通会话仍记录账号 UUID。
 func auditActor(metadata governance.AuditRequestMetadata, user string) (ref, actorType, actorName string) {
-	if metadata.ActorType == "api_token" && metadata.ActorRef != "" {
-		return metadata.ActorRef, "api_token", metadata.ActorName
+	if (metadata.ActorType == "api_token" || metadata.ActorType == "mcp_token") && metadata.ActorRef != "" {
+		return metadata.ActorRef, metadata.ActorType, metadata.ActorName
 	}
 	return user, "user", ""
 }
@@ -71,8 +71,8 @@ func (t txStore) AuditLogs(ctx context.Context, f governance.AuditFilter) ([]gov
 		args = append(args, f.ResourceType)
 	}
 	if f.KBID != "" {
-		query += ` AND x.kb_id=?`
-		args = append(args, f.KBID)
+		query += ` AND (x.kb_id=? OR (x.action='kb.embedding.call' AND x.changes @> jsonb_build_object('kb_ids',jsonb_build_array(?::text))))`
+		args = append(args, f.KBID, f.KBID)
 	}
 	if !f.AfterAt.IsZero() && f.AfterID > 0 {
 		query += ` AND (x.created_at,x.id)<(?,?)`

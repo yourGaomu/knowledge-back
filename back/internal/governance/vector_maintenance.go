@@ -75,10 +75,12 @@ func openActiveVectorMaintenance(ctx context.Context, auth *Service, factory Vec
 type vectorWriteCallKey struct{}
 
 type vectorWriteCall struct {
-	auth   *Service                              // 权威治理与空间凭证读取入口。
-	scope  DocumentScope                         // 任务账本内的空间和库 UUID。
-	active KBEmbeddingRebuild                    // 任务获准使用的活动模型和固定物理目标。
-	check  func(context.Context, KBReader) error // 在一致读取快照中核对租约及即将发送的来源正文。
+	auth      *Service                              // 权威治理与空间凭证读取入口。
+	scope     DocumentScope                         // 任务账本内的空间和库 UUID。
+	active    KBEmbeddingRebuild                    // 任务获准使用的活动模型和固定物理目标。
+	check     func(context.Context, KBReader) error // 在一致读取快照中核对租约及即将发送的来源正文。
+	requestID string                                // 触发投影的原始请求 UUID，仅用于审计关联。
+	flow      string                                // 固定业务阶段标识，不来自请求参数。
 }
 
 func (c vectorWriteCall) verify(ctx context.Context, expected *modelruntime.Binding) (binding modelruntime.Binding, key string, err error) {
@@ -150,6 +152,8 @@ func (c vectorWriteCall) open(ctx context.Context, factory VectorMaintenanceFact
 	if err != nil {
 		return ctx, nil, err
 	}
+	ctx = WithAuditRequestID(ctx, c.requestID)
+	ctx, _ = withEmbeddingUsageAudit(ctx, c.auth, nil, c.scope.Space, []string{c.scope.KB}, binding, c.active.ProfileHash, c.flow)
 	index, err := factory.OpenVectorMaintenance(ctx, c.active.ShadowTarget, c.active.Profile, provider)
 	if err != nil {
 		return ctx, nil, err

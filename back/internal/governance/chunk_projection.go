@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hibiken/asynq"
+	"myai-knowledge/internal/modelruntime"
 )
 
 const ChunkProjectionTask = "knowledge:chunk_projection" // 写入当前切片修订的任务类型。
@@ -118,7 +119,7 @@ func (w ChunkProjectionWorker) writeVectorChunkProjection(ctx context.Context, p
 		}
 		if active != nil {
 			// 2. 修订由系统维护任务收敛，真正发出切片前仍须核对活动 Profile 和当前内容。
-			call := vectorWriteCall{auth: w.Auth, scope: p.Version.Scope, active: *active, check: func(ctx context.Context, r KBReader) error {
+			call := vectorWriteCall{auth: w.Auth, scope: p.Version.Scope, active: *active, requestID: p.Request, flow: "chunk_projection", check: func(ctx context.Context, r KBReader) error {
 				current, err := r.LoadChunkProjection(ctx, p.ID, p.Target, now())
 				if err != nil {
 					return err
@@ -132,13 +133,17 @@ func (w ChunkProjectionWorker) writeVectorChunkProjection(ctx context.Context, p
 			if err != nil {
 				return err
 			}
-			return index.WriteChunkProjection(callCtx, p)
+			writeErr := index.WriteChunkProjection(callCtx, p)
+			return errors.Join(writeErr, recordEmbeddingUsageAudit(callCtx, writeErr))
 		}
 	}
 	if w.Vector == nil || p.VectorTarget != w.Vector.Destination() || p.VectorProfileHash != w.Vector.ProfileHash() {
 		return ErrVectorUnavailable
 	}
-	return w.Vector.WriteChunkProjection(ctx, p)
+	ctx = WithAuditRequestID(ctx, p.Request)
+	ctx, _ = withEmbeddingUsageAudit(ctx, w.Auth, nil, p.Version.Scope.Space, []string{p.Version.Scope.KB}, modelruntime.Binding{}, p.VectorProfileHash, "chunk_projection")
+	writeErr := w.Vector.WriteChunkProjection(ctx, p)
+	return errors.Join(writeErr, recordEmbeddingUsageAudit(ctx, writeErr))
 }
 
 // Dispatch 从 PostgreSQL 扫描到期尝试，只把尝试 UUID 提交到发布队列。

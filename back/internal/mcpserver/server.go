@@ -397,6 +397,7 @@ func (s *Runtime) contextTool(token governance.MCPToken, secret string, meta req
 
 func (s *Runtime) invoke(ctx context.Context, snapshot governance.MCPToken, secret, tool string, initialKBs []string, meta requestMetadata, raw json.RawMessage, input any, work toolWork) (*mcp.CallToolResult, error) {
 	started := time.Now()
+	ctx = governance.WithAuditRequestID(ctx, meta.RequestID)
 	// 1. 每次工具调用重新校验 Token、空间成员和白名单，不依赖初始化时的授权快照。
 	readCtx, token, authErr := s.auth.AuthorizeMCPCall(ctx, secret, snapshot.ID, tool, initialKBs)
 	if authErr != nil {
@@ -421,6 +422,7 @@ func (s *Runtime) invoke(ctx context.Context, snapshot governance.MCPToken, secr
 			return s.finish(ctx, snapshot, tool, meta, started, nil, 0, authErr)
 		}
 	}
+	readCtx = governance.WithAuditMCPIdentity(readCtx, token)
 	output, kb, count, err := work(readCtx, token)
 	// 5. 返回内容前再次复核凭证范围及目标库授权，取消在调用期间已被撤销的读取。
 	if err == nil {

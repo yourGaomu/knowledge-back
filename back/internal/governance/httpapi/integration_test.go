@@ -21,7 +21,7 @@ import (
 
 const origin = "http://127.0.0.1:5173"
 const testPassword = "Synthetic#Pass123"
-const governanceMigrationCount = 39
+const governanceMigrationCount = 40
 
 type session struct {
 	cookie *http.Cookie // Opaque cookie returned by the test server.

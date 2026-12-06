@@ -165,7 +165,7 @@ func TestPostgresEmbeddingBackfillRechecksEgressAndSourceBeforeModel(t *testing.
 			} else {
 				expect(t, call(f.h, "POST", kb+"/documents/"+doc+"/withdraw", `{"reason":"模型调用前撤下"}`, &f.owner, origin), 200, "")
 			}
-			_, err := provider.Embed(ctx, []string{chunks[0].Text})
+			_, err := modelprovider.GenerateEmbeddings(ctx, provider, []string{chunks[0].Text})
 			if !errors.Is(err, modelprovider.ErrDenied) {
 				t.Fatalf("实际模型调用未被出站 Gate 阻断：%v", err)
 			}
@@ -187,4 +187,7 @@ func TestPostgresEmbeddingBackfillRechecksEgressAndSourceBeforeModel(t *testing.
 	// 2. 两次拒绝都保留原进度，撤下状态进入待重放清单。
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_kb_embedding_rebuilds WHERE id=? AND base_written=0 AND failure_code='shadow_write_unconfirmed'`, job)
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_kb_embedding_changes WHERE rebuild_id=? AND source_kind='document' AND source_id=?`, job, doc)
+	assertCount(t, f.ctx, f.store.DB, 2, `SELECT count(*) FROM knowledge_governance_audit
+	    WHERE action='kb.embedding.call' AND result='denied' AND space_id=? AND kb_id IS NULL
+	      AND changes->>'flow'='embedding_rebuild' AND changes->>'denied_embedding_calls'='1'`, scope.Space)
 }

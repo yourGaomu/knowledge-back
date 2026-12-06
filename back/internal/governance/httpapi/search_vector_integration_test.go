@@ -112,7 +112,7 @@ func TestPostgresVectorSearchUsesActiveBindingAndRechecksScope(t *testing.T) {
 				return []governance.SearchCandidate{{ID: first[0], Score: 1}}, nil
 			case "revoke":
 				expect(t, call(f.h, "PUT", f.space+"/egress-policy", `{"external_enabled":false,"grants":[]}`, &f.owner, origin), 200, "")
-				_, err := provider.Embed(ctx, []string{query})
+				_, err := modelprovider.GenerateEmbeddings(ctx, provider, []string{query})
 				if !errors.Is(err, modelprovider.ErrDenied) {
 					t.Fatalf("实际出站前未拒绝已撤销策略的查询：%v", err)
 				}
@@ -175,4 +175,7 @@ func TestPostgresVectorSearchUsesActiveBindingAndRechecksScope(t *testing.T) {
 	// 4. 出站前关闭空间策略，已构造的模型端口也不能发送查询。
 	phase = "revoke"
 	expect(t, call(h, "POST", path, vectorRequest(firstPath), &f.owner, origin), 503, "search_unavailable")
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_governance_audit
+	    WHERE action='kb.embedding.call' AND result='denied' AND space_id=? AND changes->>'flow'='search'
+	      AND changes->>'denied_embedding_calls'='1' AND changes->'kb_ids' @> jsonb_build_array(?::text)`, firstScope.Space, firstScope.KB)
 }

@@ -56,7 +56,7 @@ func (v VectorRetriever) RecallTextWithFilters(ctx context.Context, space string
 		return nil, governance.ErrSearchUnavailable
 	}
 	// 1. Embedding Provider 内部逐次复核用途与凭证；不记录查询文本或向量。
-	vectors, err := v.Embedder.Embed(ctx, []string{query})
+	vectors, err := modelprovider.GenerateEmbeddings(ctx, v.Embedder, []string{query})
 	if err != nil || len(vectors) != 1 {
 		return nil, governance.ErrSearchUnavailable
 	}
