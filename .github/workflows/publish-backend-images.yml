@@ -185,6 +185,12 @@ jobs:
       - name: 启动隔离 OpenSandbox live 测试控制面
         run: |
           set -euo pipefail
+          docker_gateway="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          if [[ -z "$docker_gateway" ]]; then
+            echo "无法读取 Docker 默认 bridge Gateway" >&2
+            exit 1
+          fi
+          echo "KNOWLEDGE_TEST_OPENSANDBOX_EXPECTED_PUBLISH_HOST=$docker_gateway" >> "$GITHUB_ENV"
           server_image='docker.io/opensandbox/server:release-1.2.1@sha256:07f9b39adb8cadf68357dd1b86367068210e960fc4cb50e11b75176387557ea7'
           docker pull "$server_image"
           docker pull 'docker.io/opensandbox/execd:release-1.2.1@sha256:6b12d17844ac7167271488302c71934e47f76abb9ddab19ec8529bd1c1c56b23'
@@ -213,8 +219,8 @@ jobs:
 
           [docker]
           network_mode = "bridge"
-          host_ip = "127.0.0.1"
-          publish_host = "127.0.0.1"
+          host_ip = "$docker_gateway"
+          publish_host = "$docker_gateway"
           port_range_min = 40000
           port_range_max = 40100
           drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
@@ -261,6 +267,8 @@ jobs:
               wait "$parser_pid" 2>/dev/null || true
             fi
             docker rm -f "$s3_container" >/dev/null 2>&1 || true
+          docker ps -aq --filter label=opensandbox.io/egress-sidecar-for | xargs -r docker rm -f >/dev/null 2>&1 || true
+          docker ps -aq --filter label=opensandbox.io/id | xargs -r docker rm -f >/dev/null 2>&1 || true
           docker rm -f knowledge-test-opensandbox >/dev/null 2>&1 || true
           docker volume rm knowledge-test-s3-data knowledge-test-opensandbox-data >/dev/null 2>&1 || true
           }
@@ -301,6 +309,16 @@ jobs:
                 echo "=== OpenSandbox Server 容器诊断 ===" >&2
                 docker ps --all --filter name=knowledge-test-opensandbox >&2
                 docker logs --tail 200 knowledge-test-opensandbox >&2 || true
+                echo "=== OpenSandbox egress sidecar 诊断 ===" >&2
+                sidecar_ids="$(docker ps --all --quiet --filter label=opensandbox.io/egress-sidecar-for)"
+                if [[ -z "$sidecar_ids" ]]; then
+                  echo "未找到 egress sidecar 容器" >&2
+                fi
+                while IFS= read -r sidecar_id; do
+                  [[ -n "$sidecar_id" ]] || continue
+                  docker inspect --format '容器={{.Name}} 状态={{.State.Status}} 退出码={{.State.ExitCode}} 端口={{json .NetworkSettings.Ports}}' "$sidecar_id" >&2 || true
+                  docker logs --tail 100 "$sidecar_id" >&2 || true
+                done <<< "$sidecar_ids"
                 exit 1
               fi
               for test_name in \
