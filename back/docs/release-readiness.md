@@ -100,6 +100,7 @@
 - [x] 2026-12-06 推送 `5602008185b4dec6bf72e5ade6210f7face6af4b` 后，GitHub Actions 运行 `47619949413` 的后端测试、API 镜像和 Parser 镜像 Job 均为 success。测试 Job 配置隔离 PostgreSQL DSN 并运行 `go test ./...`，因此新增 REST 拒绝及 Embedding 用量 PostgreSQL 集成测试未因缺少 DSN 跳过；成功构建并发布本提交的后端 API 与 Parser 镜像。此结果不覆盖隔离 OpenSandbox live 执行/出站、服务器动态端口公网隔离、真实 Embedding Provider 请求及对象存储分片上传联调。
 - [x] GitHub Actions 发布工作流已升级到支持 Node 24 的当前主版本 Action；2026-12-06 对 `98c599a352074ca2cf1e663e7a31333b38912cb5` 的运行 `47620968990` 全流程 Success，后端测试、API 镜像和 Parser 镜像均完成，验证更新后的工作流仍可运行。
 - [x] 后端发布工作流加入隔离 RustFS 1.0.7 S3 兼容实例，并在 `go test ./...` 中启用正式分片上传集成测试。2026-12-06 对 `371d154` 的运行 `47621860800` 全流程成功，涵盖 PostgreSQL、上传会话 REST 与 S3 Multipart 分片写入/续传/完成链路；该结果不替代目标部署的 MinIO/S3 联测。
+- [x] 上传续传、REST 拒绝审计和 Embedding 用量审计三个关键 PostgreSQL 集成测试现在先以 `-count=1 -v` 单独运行；发布门禁明确要求每项都有 PASS 且无 SKIP。2026-12-06 对 `f50d81d` 的运行 `47622713070` 全流程成功，验证 no-skip 门禁以及 API/Parser 镜像发布。
 - [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及目标部署 MinIO/S3 联调。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
 - [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
