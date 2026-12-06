@@ -4,6 +4,8 @@ package graphsearch
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -33,10 +35,11 @@ var (
 )
 
 type Config struct {
-	Endpoint string // 平台配置的 Neo4j Query API 根地址；远端使用 HTTPS。
-	Database string // 平台指定的数据库名，不来自查询参数。
-	Username string // 按调用用途授予最小权限的独立账号。
-	Password string // Neo4j 账号凭证，不进入错误或日志。
+	Endpoint  string // 平台配置的 Neo4j Query API 根地址；远端使用 HTTPS。
+	Database  string // 平台指定的数据库名，不来自查询参数。
+	Username  string // 按调用用途配置的独立账号；实际权限由 Neo4j 版本与账号角色决定。
+	Password  string // Neo4j 账号凭证，不进入错误或日志。
+	CACertPEM []byte // 可选的额外 PEM 根 CA；用于验证内部 HTTPS 证书。
 }
 
 type Query struct {
@@ -62,7 +65,7 @@ func NewRegistry() (*registry.Registry[Config, Channel], error) {
 		Version: 1, Capability: "graph_recall", Health: registry.DependencyProbe,
 		Fields: []registry.Field{{Name: "endpoint", Type: "string", Required: true, Rule: "Query API 根地址，非回环必须 HTTPS"},
 			{Name: "database", Type: "string", Required: true, Rule: "运维指定的数据库名称"},
-			{Name: "username", Type: "string", Required: true, Rule: "最小权限只读账号"},
+			{Name: "username", Type: "string", Required: true, Rule: "查询用途账号；数据库权限由 Neo4j 版本和账号角色决定"},
 			{Name: "password", Type: "string", Required: true, Secret: true, Rule: "数据库凭证"}},
 		Limits: registry.Limits{Timeout: 6 * time.Second, MaxInFlight: 8, PerSecond: 16, Burst: 16,
 			InputBudget: "最多 40 个种子、有界一跳扩展，响应最多 64 KiB"}}})
@@ -93,11 +96,23 @@ func openNeo4j(cfg Config, monitor *registry.Monitor) (*neo4j, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback())) ||
 		u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(cfg.Endpoint, "#%\\") ||
-		!databaseName.MatchString(cfg.Database) || cfg.Username == "" || cfg.Password == "" {
+		(u.Scheme == "http" && len(cfg.CACertPEM) > 0) || !databaseName.MatchString(cfg.Database) || cfg.Username == "" || cfg.Password == "" {
 		return nil, errConfig
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(cfg.CACertPEM) > 0 {
+		// 1. 在系统信任链上追加部署提供的内部根 CA，不关闭证书主机名校验。
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(cfg.CACertPEM) {
+			return nil, errConfig
+		}
+		transport.TLSClientConfig.RootCAs = roots
+	}
 	return &neo4j{callURL: strings.TrimRight(u.String(), "/") + "/db/" + cfg.Database + "/query/v2", cfg: cfg, monitor: monitor,
 		cache: make(map[string]cachedDictionary), flights: make(map[string]*dictionaryFlight),
 		client: &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil

@@ -126,10 +126,12 @@ services:
       # 可选 Neo4j Query API 与专用投影数据库，远端使用 HTTPS。
       KNOWLEDGE_NEO4J_URL: ${KNOWLEDGE_NEO4J_URL:-}
       KNOWLEDGE_NEO4J_DATABASE: ${KNOWLEDGE_NEO4J_DATABASE:-}
-      # Go 图谱投影专用凭证，全部 Neo4j 连接参数留空时关闭投影。
+      # 可选内部 CA 文件路径；为空时只使用容器系统根证书。
+      KNOWLEDGE_NEO4J_CA_FILE: ${KNOWLEDGE_NEO4J_CA_FILE:-}
+      # Go 图谱投影用途凭证，全部 Neo4j 连接参数留空时关闭投影。
       KNOWLEDGE_NEO4J_WRITE_USER: ${KNOWLEDGE_NEO4J_WRITE_USER:-}
       KNOWLEDGE_NEO4J_WRITE_PASSWORD: ${KNOWLEDGE_NEO4J_WRITE_PASSWORD:-}
-      # 图谱召回专用只读账号和密码，留空关闭读取。
+      # 图谱查询用途独立凭证；Neo4j Community 中它仍具有管理员级数据库权限。
       KNOWLEDGE_NEO4J_READ_USER: ${KNOWLEDGE_NEO4J_READ_USER:-}
       KNOWLEDGE_NEO4J_READ_PASSWORD: ${KNOWLEDGE_NEO4J_READ_PASSWORD:-}
       # 抽取任务每日空间/库请求和原文字节预算，原文单位 MiB，以 UTC 为日界。
@@ -140,6 +142,8 @@ services:
     volumes:
       # 持久化日志工厂的 log.txt 和轮转文件，不向其他服务挂载。
       - api_logs:/app/log
+      # 仅 Go API 读取运维提供的内部 CA；解析器不需要接触此目录。
+      - ./secrets:/run/secrets:ro
     healthcheck:
       # 检查 HTTP 进程存活，不代表依赖或文档处理的全链路状态。
       test: [CMD, curl, --fail, --silent, --max-time, '2', 'http://127.0.0.1:8091/healthz']

@@ -3,6 +3,7 @@ package graphsearch
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math/rand"
@@ -173,6 +174,64 @@ func TestNeo4jFactorySendsScopedBoundedEvidenceQuery(t *testing.T) {
 	}
 	if _, err := c.Recall(t.Context(), q); err != errRemote {
 		t.Fatalf("Neo4j 流内错误没有拒绝或脱敏：%v", err)
+	}
+}
+
+// TestNeo4jUsesConfiguredCAAndBasicAuthentication 验证内部 HTTPS 信任链和查询用途凭证。
+func TestNeo4jUsesConfiguredCAAndBasicAuthentication(t *testing.T) {
+	// 1. 启动隔离 HTTPS 服务，固定检查 Query API 路径、只读语句及用途账号。
+	var calls atomic.Int32
+	var sawTLS, sawAuth atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		user, password, ok := r.BasicAuth()
+		sawTLS.Store(r.TLS != nil)
+		sawAuth.Store(ok && user == "graph_query" && password == "test-only-password")
+		if r.Method != http.MethodPost || r.URL.Path != "/db/neo4j/query/v2" {
+			t.Errorf("Neo4j Query API 路径或方法错误：%s %s", r.Method, r.URL.Path)
+		}
+		var request graphRequest[recallParams]
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Statement != "RETURN 1 AS ready" || request.AccessMode != "Read" {
+			t.Errorf("Neo4j 健康探针请求不符合固定只读契约：%+v，错误：%v", request, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"data":{"fields":["ready"],"values":[[1]]}}`)
+	}))
+	defer server.Close()
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	factories, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 配置服务端证书作为额外受信 CA 后，应完成证书主机名校验和 Basic Auth。
+	channel, err := factories.Build(t.Context(), Neo4jEvidence, Config{Endpoint: server.URL, Database: "neo4j",
+		Username: "graph_query", Password: "test-only-password", CACertPEM: certificate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := channel.Check(t.Context()); err != nil || !sawTLS.Load() || !sawAuth.Load() || calls.Load() != 1 {
+		t.Fatalf("内部 HTTPS 查询失败：TLS=%t 账号=%t 请求数=%d 错误=%v", sawTLS.Load(), sawAuth.Load(), calls.Load(), err)
+	}
+
+	// 3. 缺少受信 CA 时必须在 TLS 握手失败，不能降级为跳过证书校验。
+	withoutCA, err := factories.Build(t.Context(), Neo4jEvidence, Config{Endpoint: server.URL, Database: "neo4j",
+		Username: "graph_query", Password: "test-only-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withoutCA.Check(t.Context()); err == nil || calls.Load() != 1 {
+		t.Fatalf("未配置 CA 时不应信任内部证书：请求数=%d 错误=%v", calls.Load(), err)
+	}
+
+	// 4. 不接受无法解析的 CA 或以明文 HTTP 搭配 CA，避免凭证降级传输。
+	for _, config := range []Config{
+		{Endpoint: server.URL, Database: "neo4j", Username: "graph_query", Password: "test-only-password", CACertPEM: []byte("not a certificate")},
+		{Endpoint: "http://127.0.0.1:7474", Database: "neo4j", Username: "graph_query", Password: "test-only-password", CACertPEM: certificate},
+	} {
+		if _, err := factories.Build(t.Context(), Neo4jEvidence, config); err == nil {
+			t.Fatal("不安全 Neo4j TLS 配置未被拒绝")
+		}
 	}
 }
 

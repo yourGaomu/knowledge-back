@@ -97,6 +97,41 @@ func TestBM25ConnectionFromEnvIncludesConfiguredIndex(t *testing.T) {
 	}
 }
 
+// TestNeo4jConfigFromEnvLoadsMountedCA 验证 Neo4j 读取配置传递内部 CA 且不泄露凭证。
+func TestNeo4jConfigFromEnvLoadsMountedCA(t *testing.T) {
+	// 1. 准备隔离的 HTTPS Neo4j 参数和临时证书文件，不访问真实数据库。
+	t.Setenv("KNOWLEDGE_NEO4J_URL", "https://neo4j:7473")
+	t.Setenv("KNOWLEDGE_NEO4J_DATABASE", "neo4j")
+	t.Setenv("KNOWLEDGE_NEO4J_WRITE_USER", "graph_writer")
+	t.Setenv("KNOWLEDGE_NEO4J_WRITE_PASSWORD", "test-only-password")
+	t.Setenv("KNOWLEDGE_NEO4J_CA_FILE", "")
+
+	// 2. 未设置 CA 文件时保留系统证书链默认行为。
+	config, err := neo4jConfigFromEnv("KNOWLEDGE_NEO4J_WRITE_USER", "KNOWLEDGE_NEO4J_WRITE_PASSWORD")
+	if err != nil || config.Endpoint != "https://neo4j:7473" || config.Username != "graph_writer" || len(config.CACertPEM) != 0 {
+		t.Fatalf("Neo4j 系统 CA 配置读取异常: endpoint=%q user=%q ca=%d err=%v", config.Endpoint, config.Username, len(config.CACertPEM), err)
+	}
+
+	// 3. 配置只读挂载的内部 CA 文件后，连接配置应携带证书且保留用途账号。
+	caFile := filepath.Join(t.TempDir(), "neo4j-root-ca.pem")
+	caPEM := []byte("-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal("无法准备临时 Neo4j CA 文件")
+	}
+	t.Setenv("KNOWLEDGE_NEO4J_CA_FILE", caFile)
+	config, err = neo4jConfigFromEnv("KNOWLEDGE_NEO4J_WRITE_USER", "KNOWLEDGE_NEO4J_WRITE_PASSWORD")
+	if err != nil || !bytes.Equal(config.CACertPEM, caPEM) || config.Username != "graph_writer" || config.Password != "test-only-password" {
+		t.Fatalf("Neo4j 内部 CA 未正确传递: ca=%d user=%q err=%v", len(config.CACertPEM), config.Username, err)
+	}
+
+	// 4. 缺失证书必须安全失败，错误信息不得回显本地路径。
+	missing := filepath.Join(t.TempDir(), "missing.pem")
+	t.Setenv("KNOWLEDGE_NEO4J_CA_FILE", missing)
+	if _, err := neo4jConfigFromEnv("KNOWLEDGE_NEO4J_WRITE_USER", "KNOWLEDGE_NEO4J_WRITE_PASSWORD"); err == nil || strings.Contains(err.Error(), missing) {
+		t.Fatalf("Neo4j 缺失 CA 文件应脱敏失败: %v", err)
+	}
+}
+
 func TestCredentialVaultFromEnvAllowsDisabledAndLoadsConfiguredKeyring(t *testing.T) {
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEK_CURRENT", "")
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON", "")

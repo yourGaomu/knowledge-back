@@ -115,10 +115,12 @@ services:
       # 已部署的 Neo4j Query API 根地址和图谱数据库；远端使用 HTTPS。
       KNOWLEDGE_NEO4J_URL: ${KNOWLEDGE_NEO4J_URL:-}
       KNOWLEDGE_NEO4J_DATABASE: ${KNOWLEDGE_NEO4J_DATABASE:-}
-      # Neo4j 投影写入凭证，仅传给 Go；整组不填则关闭图谱投影。
+      # 可选的内部 CA 文件路径；为空时仅信任容器系统根证书。
+      KNOWLEDGE_NEO4J_CA_FILE: ${KNOWLEDGE_NEO4J_CA_FILE:-}
+      # Neo4j 投影用途凭证，仅传给 Go；整组不填则关闭图谱投影。
       KNOWLEDGE_NEO4J_WRITE_USER: ${KNOWLEDGE_NEO4J_WRITE_USER:-}
       KNOWLEDGE_NEO4J_WRITE_PASSWORD: ${KNOWLEDGE_NEO4J_WRITE_PASSWORD:-}
-      # 图谱召回专用只读凭证，留空关闭读取。
+      # 图谱查询用途的独立凭证，留空关闭读取；Community 下该账号仍具有管理员级权限。
       KNOWLEDGE_NEO4J_READ_USER: ${KNOWLEDGE_NEO4J_READ_USER:-}
       KNOWLEDGE_NEO4J_READ_PASSWORD: ${KNOWLEDGE_NEO4J_READ_PASSWORD:-}
       # 空间/库每天允许的模型调用数和原文体积，单位 MiB，以 UTC 为日界。

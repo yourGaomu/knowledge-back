@@ -33,12 +33,12 @@
 - `go test -count=1 -v ./internal/opensearch -run 'TestVectorLiveProvisioningAndProfileBinding|TestVectorLiveRecall'`：设置 `KNOWLEDGE_TEST_KNN_URL`（可选配对 `KNOWLEDGE_TEST_KNN_USER` / `KNOWLEDGE_TEST_KNN_PASSWORD`），使用启用 k-NN 的隔离 OpenSearch 2.19.3，验证正式向量 mapping 创建、Profile/UUID 绑定、Lucene 召回前过滤及修订号；只创建和清理合成索引。
 - `go test -count=1 -v ./internal/opensearch -run TestBM25LiveCJKAnalyzer`：设置 `KNOWLEDGE_TEST_OPENSEARCH_URL`（可选配对 Basic Auth），真实验证内置 CJK 分词对中文问句召回合成制度证据。
 - `go test -count=1 -v ./internal/ingest -run TestOpenSandboxLiveDefaultDeny`：仅在显式提供隔离 OpenSandbox 测试控制面、测试凭证和合成镜像时创建临时沙盒，验证直连公共 IPv4 被默认拒绝并清理沙盒；本轮因无 Docker/隔离控制面而跳过。
-- `go test -count=1 -v ./internal/graphsearch -run TestNeo4jLiveEvidence`：设置 `KNOWLEDGE_TEST_NEO4J_URL`、`KNOWLEDGE_TEST_NEO4J_DATABASE`、`KNOWLEDGE_TEST_NEO4J_USER`、`KNOWLEDGE_TEST_NEO4J_PASSWORD`，只使用隔离库和测试写账号。Neo4j Query API 需启用内部 Bolt。本次用 5.26.0 验证只读探针、一跳证据、空间/库/版本过滤及 Hub 上限；生产召回账号应仅有查询权限。
+- `go test -count=1 -v ./internal/graphsearch -run TestNeo4jLiveEvidence`：设置 `KNOWLEDGE_TEST_NEO4J_URL`、`KNOWLEDGE_TEST_NEO4J_DATABASE`、`KNOWLEDGE_TEST_NEO4J_USER`、`KNOWLEDGE_TEST_NEO4J_PASSWORD`，只使用隔离库和测试写账号。Neo4j Query API 需启用 HTTPS 或使用仅限回环的 HTTP。本次用 5.26.0 验证固定只读探针、一跳证据、空间/库/版本过滤及 Hub 上限；Community 下测试及生产账号均有管理员权限，不能把生产查询账号视为数据库只读账号。
 - 向量索引接入生产前由运维按 `vec_chunks_<profile_hash>[_gN]` 建物理索引。映射 `_meta.profile_hash` 必须匹配完整 Profile，`vector` 字段采用 `knn_vector`、Lucene HNSW，数据库权威状态仍需核对索引 UUID 和切片修订号。图谱种子由调用方使用按库词典生成；`Dictionary` 共用名称与问句规范化，长词优先，跳过歧义和单字词。
 
 ## 尚待生产环境验收的边界
 
 - 通过真实 Cohere/百炼、Embedding 及企业端点验证供应商字段兼容、成功/失败路径和账单口径；缺少供应商用量时必须保持未知，不能估算成账单。
 - 在目标 OpenSandbox 控制面验证解析镜像、后台探针、清理、默认拒绝出站及动态执行端口公网隔离；真实生产 OpenSearch 完成 TLS/账号、双索引局部失败恢复、并发发布和企业 CJK 语料质量验收。
-- 真实 PostgreSQL/Redis/OpenSearch/Neo4j 环境下运行全套权限、撤权、MCP、Embedding 用量审计和恢复测试；容量、备份恢复、安全测试与检索评测按[上线清单](release-readiness.md)执行。
+- 真实 PostgreSQL/Redis/OpenSearch/Neo4j 环境下运行全套权限、撤权、MCP、Embedding 用量审计和恢复测试；容量、备份恢复、安全测试与检索评测按[上线清单](release-readiness.md)执行。Neo4j Community 账号无数据库级最小权限隔离，须通过只开放 Docker 内网、TLS、独立强密码及固定查询实现纵深防护。
 - 数据源 Connector 属于后续扩展；V1 不提供空实现或隐式回退，也没有恢复弃用的索引模式。
