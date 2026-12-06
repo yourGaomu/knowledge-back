@@ -88,7 +88,7 @@ Content-Type: application/json
 
 这是 OpenSearch 的增量 Mapping 更新：保留现有索引 UUID、数据和知识库发布目标；不要删索引、改名或创建新 UUID，否则现有知识库绑定的发布目标不会自动迁移。若现有字段类型不兼容，当前版本不提供自动重建/切换流程，须先安排受控索引迁移，不能直接滚动升级服务。
 
-026 数据迁移会为所有已发布且仍活动的知识库文档登记一次元数据投影，索引 Worker 在启动校验通过后逐批补齐新字段并刷新；迁移期间这些文档的 `metadata_sync` 为 `pending`，完成后恢复为 `synced`。配置 `KNOWLEDGE_OPENSEARCH_URL` 和 `KNOWLEDGE_OPENSEARCH_BM25_INDEX` 指向原物理索引；Basic Auth 用户名和密码必须同时填写。后端启动时校验索引 UUID 及严格字段/CJK/BM25 Mapping，不兼容时失败关闭。向量检索依赖已配置的 BM25 服务，但 BM25-only 不需要 Embedding 配置。
+026 数据迁移会为所有已发布且仍活动的知识库文档登记一次元数据投影，索引 Worker 在启动校验通过后逐批补齐新字段并刷新；迁移期间这些文档的 `metadata_sync` 为 `pending`，完成后恢复为 `synced`。配置 `KNOWLEDGE_OPENSEARCH_URL` 和 `KNOWLEDGE_OPENSEARCH_BM25_INDEX` 指向原物理索引；Basic Auth 用户名和密码必须同时填写。内部 HTTPS 部署可将 PEM 根 CA 放入 `deploy/secrets/`，容器只读挂载到 `/run/secrets/`，再将 `KNOWLEDGE_OPENSEARCH_CA_FILE` 设为容器内绝对路径。Go 客户端在系统信任链基础上追加该 CA，仍严格验证证书链、有效期和 URL 主机名；不支持跳过证书校验。后端启动时校验索引 UUID 及严格字段/CJK/BM25 Mapping，不兼容时失败关闭。向量检索依赖已配置的 BM25 服务，但 BM25-only 不需要 Embedding 配置。
 
 6. 如需向量检索，先在 `.env` 完整配置 `KNOWLEDGE_EMBEDDING_BASE_URL`、`KNOWLEDGE_EMBEDDING_MODEL`、`KNOWLEDGE_EMBEDDING_MODEL_VERSION`、`KNOWLEDGE_EMBEDDING_DIMENSIONS` 和密钥管理器提供的 `KNOWLEDGE_EMBEDDING_API_KEY`，并配置 OpenSearch 连接。该部署级密钥只进入 Go API 进程，通过受限 OpenAI-compatible Embedding 出站端口调用；不写数据库、日志、Asynq 或解析沙盒。V1 当前是单部署 Embedding Profile，不是空间 BYOK 凭证管理。
 7. 向量 Profile 由 Provider、Base URL 身份、模型/版本、`index_prefix+chunk_text_v1` 预处理、维度、`cosinesimil` 距离及 `unit_l2` 归一化组成。每一项都会参与 SHA-256；变更任一项须使用新物理索引并重建，不能修改已有向量索引 mapping。

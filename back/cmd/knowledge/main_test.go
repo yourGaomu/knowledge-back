@@ -47,6 +47,36 @@ func TestNewRedisTLSConfigRejectsAddressWithoutPort(t *testing.T) {
 	}
 }
 
+// TestOpenSearchConnectionLoadsMountedCA 验证 OpenSearch 使用独立只读 CA 文件，且缺失文件会安全失败。
+func TestOpenSearchConnectionLoadsMountedCA(t *testing.T) {
+	// 1. 未配置 CA 时连接适配器继续使用系统证书库。
+	t.Setenv("KNOWLEDGE_OPENSEARCH_URL", "https://myai-opensearch:9200")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_USER", "knowledge_runtime")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_PASSWORD", "test-only-password")
+	t.Setenv("KNOWLEDGE_OPENSEARCH_CA_FILE", "")
+	config, err := opensearchConnection()
+	if err != nil || config.Endpoint != "https://myai-opensearch:9200" || len(config.CACertPEM) != 0 {
+		t.Fatalf("系统 CA 配置读取异常：endpoint=%q ca=%d err=%v", config.Endpoint, len(config.CACertPEM), err)
+	}
+
+	// 2. 证书内容由传输适配器校验；此处只验证 CA 文件读取和配置传递。
+	caFile := filepath.Join(t.TempDir(), "root-ca.pem")
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatal("无法准备 CA 测试文件")
+	}
+	t.Setenv("KNOWLEDGE_OPENSEARCH_CA_FILE", caFile)
+	config, err = opensearchConnection()
+	if err != nil || len(config.CACertPEM) == 0 || config.Username != "knowledge_runtime" || config.Password != "test-only-password" {
+		t.Fatalf("挂载 CA 配置读取异常：ca=%d err=%v", len(config.CACertPEM), err)
+	}
+
+	// 3. 文件不存在时明确失败，不能静默退回未校验证书的连接。
+	t.Setenv("KNOWLEDGE_OPENSEARCH_CA_FILE", filepath.Join(t.TempDir(), "missing.pem"))
+	if _, err := opensearchConnection(); err == nil || strings.Contains(err.Error(), "missing.pem") {
+		t.Fatalf("缺失 CA 文件应脱敏失败：%v", err)
+	}
+}
+
 func TestCredentialVaultFromEnvAllowsDisabledAndLoadsConfiguredKeyring(t *testing.T) {
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEK_CURRENT", "")
 	t.Setenv("KNOWLEDGE_CREDENTIAL_KEKS_JSON", "")

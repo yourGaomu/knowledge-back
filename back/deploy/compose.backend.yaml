@@ -111,6 +111,7 @@ services:
       KNOWLEDGE_OPENSEARCH_BM25_INDEX: ${KNOWLEDGE_OPENSEARCH_BM25_INDEX:-}
       KNOWLEDGE_OPENSEARCH_USER: ${KNOWLEDGE_OPENSEARCH_USER:-}
       KNOWLEDGE_OPENSEARCH_PASSWORD: ${KNOWLEDGE_OPENSEARCH_PASSWORD:-}
+      KNOWLEDGE_OPENSEARCH_CA_FILE: ${KNOWLEDGE_OPENSEARCH_CA_FILE:-}
       # 已部署的 Neo4j Query API 根地址和图谱数据库；远端使用 HTTPS。
       KNOWLEDGE_NEO4J_URL: ${KNOWLEDGE_NEO4J_URL:-}
       KNOWLEDGE_NEO4J_DATABASE: ${KNOWLEDGE_NEO4J_DATABASE:-}
@@ -148,6 +149,8 @@ services:
     volumes:
       # 仅 Go 后端持久化应用日志。
       - api_logs:/app/log
+      # 可选的内部 CA 根证书目录只读挂载；不放入解析器或临时沙盒。
+      - ./secrets:/run/secrets:ro
     healthcheck:
       test: [CMD, curl, --fail, --silent, --max-time, "2", http://127.0.0.1:8091/healthz]
       interval: 15s

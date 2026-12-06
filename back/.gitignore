@@ -14,5 +14,6 @@ __pycache__/
 log/
 *.log
 /deploy/opensandbox-data/
+/deploy/secrets/
 *.exe
 *.test

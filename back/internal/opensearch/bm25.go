@@ -3,6 +3,8 @@ package opensearch
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,10 +34,11 @@ var indexName = regexp.MustCompile(`^bm25_chunks_[a-z0-9_]{1,96}$`)
 
 // Config 是运维提供的服务端连接配置，不能由搜索请求指定。
 type Config struct {
-	Endpoint string // OpenSearch 服务根地址；非回环地址必须使用 HTTPS。
-	Index    string // 预先确定的具体 BM25 物理索引名称。
-	Username string // 可选 Basic Auth 用户名。
-	Password string // 可选 Basic Auth 密码。
+	Endpoint  string // OpenSearch 服务根地址；非回环地址必须使用 HTTPS。
+	Index     string // 预先确定的具体 BM25 物理索引名称。
+	Username  string // 可选 Basic Auth 用户名；使用认证时必须与密码同时提供。
+	Password  string // 可选 Basic Auth 密码；使用认证时必须与用户名同时提供。
+	CACertPEM []byte // 可选的额外 PEM 根 CA；用于验证内部 HTTPS 证书，空值使用系统根证书。
 }
 
 // BM25 管理一个确定的 Analyzer Profile 池，不拥有业务权限及发布状态。
@@ -106,13 +109,25 @@ func newIndexClient(cfg Config, names *regexp.Regexp) (*indexClient, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(cfg.Endpoint, "#") ||
-		(u.Scheme == "http" && !net.ParseIP(u.Hostname()).IsLoopback()) || !names.MatchString(cfg.Index) ||
+		(u.Scheme == "http" && (!net.ParseIP(u.Hostname()).IsLoopback() || len(cfg.CACertPEM) > 0)) || !names.MatchString(cfg.Index) ||
 		(cfg.Username == "") != (cfg.Password == "") {
 		return nil, errors.New("OpenSearch 连接或索引配置无效")
 	}
 	cfg.Endpoint = strings.TrimSuffix(u.String(), "/")
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(cfg.CACertPEM) > 0 {
+		// 1. 在系统信任链基础上追加受控部署 CA，保留证书主机名校验。
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(cfg.CACertPEM) {
+			return nil, errors.New("OpenSearch CA 证书格式无效")
+		}
+		transport.TLSClientConfig.RootCAs = roots
+	}
 	return &indexClient{config: cfg, client: &http.Client{
 		Transport: transport, Timeout: requestTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

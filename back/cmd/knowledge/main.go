@@ -312,7 +312,11 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 		search.ObserveSuccess = searchMetrics.Observe
 		if governanceService.SpaceModelsEnabled() {
 			// 1. 每库检索工厂只打开已生效的物理目标。模型授权与密钥均从请求时的治理快照读取。
-			vectorIndexes, err := opensearch.NewShadowVectorIndexes(opensearchConnection(), vectorFactories)
+			connection, err := opensearchConnection()
+			if err != nil {
+				return err
+			}
+			vectorIndexes, err := opensearch.NewShadowVectorIndexes(connection, vectorFactories)
 			if err != nil {
 				return safeStartupError("初始化知识库向量索引工厂", err)
 			}
@@ -716,9 +720,11 @@ func newRedisTLSConfig(addr, serverName string) (*tls.Config, error) {
 
 // configurePublisher 从运维配置解析一个物理 BM25 适配器；没有配置时不启用发布或检索。
 func configurePublisher(ctx context.Context) (retrieval.BM25Channel, func() []registry.Report, error) {
-	cfg := opensearch.Config{Endpoint: os.Getenv("KNOWLEDGE_OPENSEARCH_URL"), Index: os.Getenv("KNOWLEDGE_OPENSEARCH_BM25_INDEX"),
-		Username: os.Getenv("KNOWLEDGE_OPENSEARCH_USER"), Password: os.Getenv("KNOWLEDGE_OPENSEARCH_PASSWORD")}
-	if cfg == (opensearch.Config{}) {
+	cfg, err := opensearchConnection()
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Endpoint == "" && cfg.Index == "" && cfg.Username == "" && cfg.Password == "" && len(cfg.CACertPEM) == 0 {
 		return nil, nil, nil
 	}
 	factories, err := retrieval.NewChannelFactories()
@@ -739,7 +745,10 @@ func configureVector(ctx context.Context, factories *registry.Registry[opensearc
 		return nil, err
 	}
 	indexName := getEnv("KNOWLEDGE_OPENSEARCH_VECTOR_INDEX", "vec_chunks_"+hash)
-	index := opensearchConnection()
+	index, err := opensearchConnection()
+	if err != nil {
+		return nil, err
+	}
 	index.Index = indexName
 	cfg := opensearch.VectorConfig{Index: index, Profile: profile, Embedder: embedder}
 	connect, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -747,9 +756,28 @@ func configureVector(ctx context.Context, factories *registry.Registry[opensearc
 	return factories.Build(connect, opensearch.VectorOpenSearch, cfg)
 }
 
-func opensearchConnection() opensearch.Config {
-	return opensearch.Config{Endpoint: os.Getenv("KNOWLEDGE_OPENSEARCH_URL"), Username: os.Getenv("KNOWLEDGE_OPENSEARCH_USER"),
-		Password: os.Getenv("KNOWLEDGE_OPENSEARCH_PASSWORD")}
+// opensearchConnection 读取受控 OpenSearch 连接参数及可选的内部 CA 证书。
+// 入参：无；连接地址、账号和 CA 文件位置来自部署环境变量。
+// 出参：可供 BM25 与向量适配器共用的连接配置；CA 文件缺失、超限或不可读时返回安全错误。
+func opensearchConnection() (opensearch.Config, error) {
+	// 1. 先读取普通连接字段；绝不把凭证内容写入日志或错误。
+	cfg := opensearch.Config{Endpoint: strings.TrimSpace(os.Getenv("KNOWLEDGE_OPENSEARCH_URL")),
+		Username: os.Getenv("KNOWLEDGE_OPENSEARCH_USER"), Password: os.Getenv("KNOWLEDGE_OPENSEARCH_PASSWORD")}
+	// 2. CA 文件仅作为额外信任根，不关闭 HTTPS 证书和主机名校验。
+	caPath := strings.TrimSpace(os.Getenv("KNOWLEDGE_OPENSEARCH_CA_FILE"))
+	if caPath == "" {
+		return cfg, nil
+	}
+	info, err := os.Stat(caPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 1<<20 {
+		return opensearch.Config{}, errors.New("OpenSearch CA 文件不可读或大小无效")
+	}
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		return opensearch.Config{}, errors.New("无法读取 OpenSearch CA 文件")
+	}
+	cfg.CACertPEM = caPEM
+	return cfg, nil
 }
 
 type embeddingGate struct {

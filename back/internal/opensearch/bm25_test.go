@@ -3,6 +3,7 @@ package opensearch
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,12 +134,39 @@ func TestBM25RefusesUnsafeConfiguration(t *testing.T) {
 			t.Error("接受了不安全的连接配置")
 		}
 	}
+	if _, err := NewBM25(Config{Endpoint: "https://opensearch.example", Index: testIndex, CACertPEM: []byte("not a certificate")}); err == nil {
+		t.Fatal("接受了无效的内部 CA 证书")
+	}
 	b := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		t.Error("零发布序号不应发送远端请求")
 		w.WriteHeader(500)
 	})
 	if hits, err := b.Search(context.Background(), Query{SpaceID: "space_1", KBID: "kb_1", Text: "财务", Limit: 5}); err != nil || len(hits) != 0 {
 		t.Fatalf("未发布知识库应返回空结果：%v / %v", hits, err)
+	}
+}
+
+func TestBM25UsesConfiguredCAAndBasicAuthentication(t *testing.T) {
+	// 1. 使用测试 HTTPS 服务的证书作为受控 CA，检查 TLS 和 Basic Auth。
+	var sawTLS, sawAuth bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawTLS = r.TLS != nil
+		user, password, ok := r.BasicAuth()
+		sawAuth = ok && user == "knowledge_runtime" && password == "test-only-password"
+		_, _ = io.WriteString(w, "{\"ok\":true}")
+	}))
+	defer server.Close()
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	adapter, err := NewBM25(Config{Endpoint: server.URL, Index: testIndex, Username: "knowledge_runtime", Password: "test-only-password", CACertPEM: certificate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response map[string]bool
+	if err := adapter.request(t.Context(), http.MethodGet, "/", "", nil, &response); err != nil {
+		t.Fatalf("可信 CA 的 HTTPS 请求失败：%v", err)
+	}
+	if !sawTLS || !sawAuth || !response["ok"] {
+		t.Fatalf("TLS/Basic Auth 未按配置传输：tls=%t auth=%t response=%v", sawTLS, sawAuth, response)
 	}
 }
 
