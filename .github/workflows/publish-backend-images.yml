@@ -298,6 +298,9 @@ jobs:
             if python -c 'import socket; socket.create_connection(("127.0.0.1", 15051), timeout=0.5).close()' 2>/dev/null; then
               if ! go test -count=1 -v ./... > "$RUNNER_TEMP/knowledge-go-tests.log" 2>&1; then
                 cat "$RUNNER_TEMP/knowledge-go-tests.log" >&2
+                echo "=== OpenSandbox Server 容器诊断 ===" >&2
+                docker ps --all --filter name=knowledge-test-opensandbox >&2
+                docker logs --tail 200 knowledge-test-opensandbox >&2 || true
                 exit 1
               fi
               for test_name in \
