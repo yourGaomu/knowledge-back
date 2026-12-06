@@ -16,7 +16,7 @@
 - [x] 接通个人显示名称修改和在线改密；改密要求当前密码，保留当前会话、撤销其他会话，并写入不含密码的审计摘要。
 - [x] 接通仅平台管理员可访问的 `/admin/health`；对已装配依赖执行限时探测，未配置项明确返回 `unknown`，返回实际 Asynq 队列积压与滚动 24 小时终态失败数。每队列扫描最多 500 条归档任务，达到上限会把 Worker 标为降级；失败原因不外泄，日志只在脱敏状态变化时记录。
 - [x] 健康页运行指标改由 PostgreSQL 持久化统计：24 小时成功/失败解析终态比、最近 60 个完整 UTC 分钟成功检索的分桶 P95、最近 1 小时已提交 MCP 审计数。检索计数为固定分钟/延迟槽位循环表，不存查询、身份或逐请求记录；没有解析/检索样本时省略对应数值，MCP 已装配时的真实零调用返回 0。隔离 PostgreSQL 已验证迁移、统计窗口、分位桶、未装配与真实零值，以及健康报告缓存副本隔离；实际服务进程及前端端到端仍待上线前验收。
-- [x] 在隔离 PostgreSQL 随机 Schema 验收权限、平台/空间治理、审计动作/筛选/游标、文档生命周期及 MCP Token 创建/调用审计/撤权。分片上传真实 S3 联调仍需另设隔离对象存储。
+- [x] 在隔离 PostgreSQL 随机 Schema 验收权限、平台/空间治理、审计动作/筛选/游标、文档生命周期及 MCP Token 创建/调用审计/撤权。分片上传另在 GitHub Actions 中通过 RustFS 1.0.7 S3 兼容服务执行真实 REST/S3 多段上传联测；目标部署所用 MinIO/S3 服务仍需验收。
 - [x] 本地完整代码测试矩阵：`go test -count=1 ./...`、`go vet ./...`、Python `unittest discover`（15 项）、前端 ESLint、Vitest（18 文件/37 项）及生产构建均通过；Go live 集成使用隔离 PostgreSQL、Redis、OpenSearch 2.19.3 与 Neo4j 5.26.22。Python/Sandbox 实际控制面仍需独立部署验收。
 - [x] 所有五份后端 Compose YAML 均通过 YAML 语法解析；由于本地无 Docker Engine，Compose 合并/变量插值语义、容器启动冒烟和回滚仍未验证。
 
@@ -99,7 +99,8 @@
 - [x] Neo4j 5.26.22 Community、HTTP Query API 就绪检查及 PostgreSQL/Redis/OpenSearch live 服务已进入后端发布工作流。2026-12-05 对 `b97ca91d738592c8f9ed37a238c57b6e18779ec4` 的 GitHub Actions 运行 `47556372586` 中，后端测试、API 镜像和 Parser 镜像三个 Job 均为 success。
 - [x] 2026-12-06 推送 `5602008185b4dec6bf72e5ade6210f7face6af4b` 后，GitHub Actions 运行 `47619949413` 的后端测试、API 镜像和 Parser 镜像 Job 均为 success。测试 Job 配置隔离 PostgreSQL DSN 并运行 `go test ./...`，因此新增 REST 拒绝及 Embedding 用量 PostgreSQL 集成测试未因缺少 DSN 跳过；成功构建并发布本提交的后端 API 与 Parser 镜像。此结果不覆盖隔离 OpenSandbox live 执行/出站、服务器动态端口公网隔离、真实 Embedding Provider 请求及对象存储分片上传联调。
 - [x] GitHub Actions 发布工作流已升级到支持 Node 24 的当前主版本 Action；2026-12-06 对 `98c599a352074ca2cf1e663e7a31333b38912cb5` 的运行 `47620968990` 全流程 Success，后端测试、API 镜像和 Parser 镜像均完成，验证更新后的工作流仍可运行。
-- [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及对象存储分片上传联调。不以 Mock 代替未覆盖的关键安全验收。
+- [x] 后端发布工作流加入隔离 RustFS 1.0.7 S3 兼容实例，并在 `go test ./...` 中启用正式分片上传集成测试。2026-12-06 对 `371d154` 的运行 `47621860800` 全流程成功，涵盖 PostgreSQL、上传会话 REST 与 S3 Multipart 分片写入/续传/完成链路；该结果不替代目标部署的 MinIO/S3 联测。
+- [ ] 补齐隔离 OpenSandbox live 出站/执行测试、服务器动态端口公网隔离验证、真实 Embedding Provider 请求及目标部署 MinIO/S3 联调。不以 Mock 代替未覆盖的关键安全验收。
 - [ ] 从本地无 Docker CLI 的工作环境完成 Docker Compose 语义校验、镜像启动冒烟及回滚演练。
 - [x] GitHub Actions 已成功发布后端 API 与 Parser 的 GHCR 镜像（`main`、`latest` 和 SHA 标签）。这是 CI 构建产物，不代表 V1 GA 或服务器已升级。
 - [ ] 前端独立构建产物发布到现有 Nginx 静态目录；GA 验收后再执行服务器部署、迁移、健康检查、反向代理、TLS、回滚版本和数据备份核查。
