@@ -220,13 +220,13 @@ func (p *OpenSandboxParser) Parse(ctx context.Context, name string, content []by
 }
 
 func (p *OpenSandboxParser) runTask(ctx context.Context, name string, content []byte, maxResult int64, options ...string) ([]byte, error) {
-	// 1. 限定原件大小，创建默认禁止出站的一次性沙盒。
+	// 1. 限定原件大小并创建默认禁止出站的一次性沙盒；控制面需等待解析镜像和策略容器就绪，单次请求超时最多 60 秒。
 	if len(content) == 0 || len(content) > MaxFileBytes {
 		return nil, status.Error(codes.InvalidArgument, "文件为空或超出大小限制")
 	}
 	requestTimeout := p.config.Timeout
-	if requestTimeout > 30*time.Second {
-		requestTimeout = 30 * time.Second
+	if requestTimeout > 60*time.Second {
+		requestTimeout = 60 * time.Second
 	}
 	var imageAuth *opensandbox.ImageAuth
 	if p.config.ImageUsername != "" {

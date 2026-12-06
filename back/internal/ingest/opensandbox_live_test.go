@@ -37,7 +37,7 @@ func TestOpenSandboxLiveDefaultDeny(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	sandbox, err := opensandbox.CreateSandbox(ctx, opensandbox.ConnectionConfig{
-		Domain: endpoint, Protocol: protocol, APIKey: apiKey, RequestTimeout: 10 * time.Second,
+		Domain: endpoint, Protocol: protocol, APIKey: apiKey, RequestTimeout: 60 * time.Second,
 	}, opensandbox.SandboxCreateOptions{
 		Image: image, ImageAuth: imageAuth,
 		ResourceLimits: opensandbox.ResourceLimits{"cpu": "1", "memory": "256Mi"},
@@ -153,7 +153,7 @@ func TestOpenSandboxLiveParserRoundTrip(t *testing.T) {
 	}
 
 	// 1. 在有界时间内执行合成 Markdown；解析请求使用与正式链路相同的默认拒绝出站策略。
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 	const expected = "OpenSandbox 隔离解析往返测试内容。"
 	blocks, err := parser.Parse(ctx, "opensandbox-smoke.md", []byte("# OpenSandbox 联调\n\n"+expected))
