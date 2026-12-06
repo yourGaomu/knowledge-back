@@ -216,6 +216,22 @@ jobs:
           parser_pid=$!
           for attempt in $(seq 1 30); do
             if python -c 'import socket; socket.create_connection(("127.0.0.1", 15051), timeout=0.5).close()' 2>/dev/null; then
+              go test -count=1 -v \
+                -run '^(TestPostgresResumableUpload|TestPostgresAuditsAuthenticatedRESTDenialsWithoutRequestData|TestPostgresEmbeddingUsageAuditStoresOnlyReportedUsage)$' \
+                ./internal/governance/httpapi 2>&1 | tee "$RUNNER_TEMP/knowledge-live-upload-audit.log"
+              for test_name in \
+                TestPostgresResumableUpload \
+                TestPostgresAuditsAuthenticatedRESTDenialsWithoutRequestData \
+                TestPostgresEmbeddingUsageAuditStoresOnlyReportedUsage; do
+                if grep -F -- "--- SKIP: $test_name" "$RUNNER_TEMP/knowledge-live-upload-audit.log"; then
+                  echo "必须的隔离集成测试被跳过：$test_name" >&2
+                  exit 1
+                fi
+                if ! grep -Fq -- "--- PASS: $test_name" "$RUNNER_TEMP/knowledge-live-upload-audit.log"; then
+                  echo "未发现必须的隔离集成测试通过记录：$test_name" >&2
+                  exit 1
+                fi
+              done
               go test ./...
               go vet ./...
               exit 0
