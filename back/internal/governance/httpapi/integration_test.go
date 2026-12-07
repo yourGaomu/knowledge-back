@@ -21,7 +21,9 @@ import (
 
 const origin = "http://127.0.0.1:5173"
 const testPassword = "Synthetic#Pass123"
-const governanceMigrationCount = 40
+
+// governanceMigrationCount 包含图谱重试策略迁移 041，供空库初始化和已有库升级验收。
+const governanceMigrationCount = 41
 
 type session struct {
 	cookie *http.Cookie // Opaque cookie returned by the test server.
