@@ -182,6 +182,7 @@ var auditActions = []AuditActionDef{
 	{Action: "doc.reparse", Label: "重新解析文档", Group: "文档管理"},
 	{Action: "doc.restore", Label: "恢复文档", Group: "文档管理"},
 	{Action: "doc.retry", Label: "重试文档处理", Group: "文档管理"},
+	{Action: "doc.graph.retry", Label: "重试文档图谱抽取", Group: "文档管理"},
 	{Action: "doc.upload", Label: "上传文档", Group: "文档管理"},
 	{Action: "doc.withdraw", Label: "撤下文档", Group: "文档管理"},
 	{Action: "doc.delete", Label: "删除文档", Group: "文档管理"},

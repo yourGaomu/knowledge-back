@@ -196,6 +196,8 @@ volumes:
 
 配置图谱投影时，先在目标 Neo4j 数据库执行 [neo4j-constraints.cypher](neo4j-constraints.cypher)，再在后端 `.env` 中配置 `KNOWLEDGE_NEO4J_URL`、`KNOWLEDGE_NEO4J_DATABASE`、`KNOWLEDGE_NEO4J_WRITE_USER` 和 `KNOWLEDGE_NEO4J_WRITE_PASSWORD`。回环测试地址可使用 HTTP。图谱 Worker 需要正式 BM25 发布索引和空间凭证密钥环。`KNOWLEDGE_GRAPH_*_DAILY_*` 控制每 UTC 日的请求次数及待抽取原文 MiB。装配后可在“知识库设置 → 图谱抽取”绑定已有空间凭证，健康页会报告 Neo4j 探针和 `knowledge-graph` 队列。
 
+`KNOWLEDGE_GRAPH_MODEL_TIMEOUT_SECONDS` 控制图谱抽取及对应凭证测试的单次模型请求时限，默认 60 秒，范围 15–65 秒。HTTP 中间件为凭证验证和结果归档预留 72 秒，自定义反向代理建议使用至少 75 秒的读取超时。连续三次抽取失败后任务暂停，可从文档图谱证据页重试生效版本。
+
 配置 `KNOWLEDGE_NEO4J_READ_USER` 和 `KNOWLEDGE_NEO4J_READ_PASSWORD` 后开放图谱证据查询、混合检索的图谱通道及 MCP `query_graph`。Neo4j Community 支持多个数据库用户，但没有角色级权限分离：每个用户都具有管理员权限。查询与投影可使用不同凭证以便区分用途、独立轮换和审计，但**查询凭证仍能修改/管理数据库，并不是真正的数据库只读凭证**。应用发出的图查询仍限制为固定只读语句，但不能代替数据库权限控制。该部署接受 Community 管理员权限，安全边界依赖强凭证、Neo4j TLS、仅 Docker 内网可达和 MyAI 应用层授权；若之后要求数据库侧读写隔离，应升级到提供角色/权限控制的版本。用配置过图谱抽取的知识库执行一次实体查询，核对返回来源可定位到当前版本，再用无库访问权的成员或 Token 验证应用层拒绝路径。
 
 ```bash

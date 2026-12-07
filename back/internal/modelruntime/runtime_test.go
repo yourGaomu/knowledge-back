@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"myai-knowledge/internal/modelegress"
 	"myai-knowledge/internal/modelprovider"
@@ -13,6 +14,30 @@ import (
 )
 
 type testGate func(context.Context, Binding, Capability) (string, error)
+
+func TestGraphTimeoutOnlyChangesGraphCalls(t *testing.T) {
+	// 1. 从最终出站授权上下文读取时限，覆盖工厂与 HTTP 出站的双重限制。
+	for _, tc := range []struct {
+		capability Capability
+		limit      time.Duration
+	}{{Graph, 60 * time.Second}, {Chat, 15 * time.Second}} {
+		r, err := NewWithGraphTimeout(testGate(func(ctx context.Context, _ Binding, got Capability) (string, error) {
+			deadline, ok := ctx.Deadline()
+			if left := time.Until(deadline); !ok || got != tc.capability || left < tc.limit-time.Second || left > tc.limit {
+				t.Fatalf("用途 %s 的有效时限为 %s", got, left)
+			}
+			return "", modelprovider.ErrDenied
+		}), 60*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding := Binding{SpaceID: "s", EndpointID: "ep", CredentialID: "key", Version: 1,
+			Adapter: modelprovider.OpenAIChat, Model: "fixture", BaseURL: "https://fixture.example/v1"}
+		if err := r.ProbeCredential(t.Context(), binding, tc.capability); !errors.Is(err, modelprovider.ErrDenied) {
+			t.Fatalf("合成测试未经过出站授权：%v", err)
+		}
+	}
+}
 
 func (g testGate) Authorize(ctx context.Context, b Binding, c Capability) (string, error) {
 	return g(ctx, b, c)

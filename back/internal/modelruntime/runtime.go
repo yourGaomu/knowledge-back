@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"time"
 
 	"myai-knowledge/internal/modelegress"
 	"myai-knowledge/internal/modelprovider"
@@ -44,20 +45,26 @@ type Gate interface {
 
 // Runtime 构造按能力与出站边界隔离的模型实例，不发起探测请求。
 type Runtime struct {
-	factories modelprovider.Factories // 首批协议的只读工厂集合。
-	gate      Gate                    // 单次调用的权威授权入口。
+	factories    modelprovider.Factories // 首批协议的只读工厂集合。
+	gate         Gate                    // 单次调用的权威授权入口。
+	graphTimeout time.Duration           // 图谱用途独立的模型调用时限。
 }
 
 // New 要求调用方提供权威授权门；缺失时不允许构造可联网的 Runtime。
 func New(gate Gate) (*Runtime, error) {
+	return NewWithGraphTimeout(gate, modelprovider.DefaultGraphTimeout)
+}
+
+// NewWithGraphTimeout 接收权威授权门和图谱时限，返回独立限制图谱调用的运行时。
+func NewWithGraphTimeout(gate Gate, graphTimeout time.Duration) (*Runtime, error) {
 	if gate == nil {
 		return nil, modelegress.ErrConfig
 	}
-	f, err := modelprovider.NewFactories()
+	f, err := modelprovider.NewFactoriesWithGraphTimeout(graphTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{factories: f, gate: gate}, nil
+	return &Runtime{factories: f, gate: gate, graphTimeout: graphTimeout}, nil
 }
 
 // Embedding 为一个已绑定向量空间构造 Provider。
@@ -134,7 +141,11 @@ func (r *Runtime) endpoint(binding Binding, capability Capability, monitor *regi
 	}
 	// 2. 仅构造绑定的协议路径；后续每次调用均通过同一身份和目的能力复核。
 	binding.InternalNets = slices.Clone(binding.InternalNets)
-	endpoint, err := modelegress.New(modelegress.Config{BaseURL: binding.BaseURL, InternalNets: binding.InternalNets, Operation: protocol.Operation, Authorize: func(ctx context.Context) (string, error) {
+	var timeout time.Duration
+	if capability == Graph {
+		timeout = r.graphTimeout
+	}
+	endpoint, err := modelegress.New(modelegress.Config{BaseURL: binding.BaseURL, InternalNets: binding.InternalNets, Operation: protocol.Operation, Timeout: timeout, Authorize: func(ctx context.Context) (string, error) {
 		// 授权实现不能修改后续调用持有的端点快照。
 		verified := binding
 		verified.InternalNets = slices.Clone(binding.InternalNets)

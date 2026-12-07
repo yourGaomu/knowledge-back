@@ -19,6 +19,7 @@ import (
 const (
 	GraphProjectionTask  = "knowledge:graph_projection"
 	GraphProjectionQueue = "knowledge-graph"
+	graphMaxAttempts     = 3
 )
 
 // ErrGraphBudget 表示空间或库的图谱抽取日预算已用完。
@@ -47,6 +48,7 @@ type GraphWork struct {
 	Text            string        // 待抽取的原文；清理时留空，不进入日志或队列。
 	Last            bool          // 当前任务是否在确认这一切片后完成。
 	Active          bool          // 当前空间与库是否都处于活动状态。
+	Failures        int           // 当前游标已经累计的自动重试失败次数。
 }
 
 // GraphProjectionReader 用于在模型发送和结果写入前重新检查批次。
@@ -58,9 +60,11 @@ type GraphProjectionReader interface {
 // GraphProjectionWriter 用于在短事务领取、结算和预留预算。
 type GraphProjectionWriter interface {
 	// ClaimGraphProjection 读取到期任务并设置租约；无可领取任务返回 ErrNotFound 或空工作项。
-	ClaimGraphProjection(ctx context.Context, id string) (GraphWork, error)
+	ClaimGraphProjection(ctx context.Context, id string, leaseTTL time.Duration) (GraphWork, error)
 	// FinishGraphProjection 按同一租约确认写入或保留游标并安排重试；被替代的任务不会提交。
-	FinishGraphProjection(ctx context.Context, work GraphWork, nextAt time.Time, retryCode string) error
+	FinishGraphProjection(ctx context.Context, work GraphWork, retry GraphRetry) error
+	// ResumeGraphProjection 按库及生效版本恢复失败任务，返回本次重新排队的数量。
+	ResumeGraphProjection(context.Context, DocumentScope, string) (int64, error)
 	// ReserveGraphBudget 原子计入两级日预算；超限返回 ErrGraphBudget 并由调用方回滚。
 	ReserveGraphBudget(ctx context.Context, scope DocumentScope, inputBytes int, limits GraphBudget) error
 	// AuditGraphReservation 记录已授权的系统调用及计入的预算，不收集正文、模型输出或密钥。
@@ -74,6 +78,14 @@ type GraphCallResult struct {
 	Outcome string                    // success、failed 或 denied。
 	Code    string                    // 脱敏的失败原因，成功时为空。
 	Usage   *modelprovider.TokenUsage // 供应商可核验的用量，未报告时为 nil。
+}
+
+// GraphRetry 是同一切片失败后持久化的调度结果，空原因表示本次写入已确认。
+type GraphRetry struct {
+	Code     string    // 脱敏原因，空值推进成功游标。
+	NextAt   time.Time // 可再次调度的时间；暂停时仅供诊断。
+	Failures int       // 当前切片累计的可计数失败次数。
+	Paused   bool      // 达到上限，等待显式重试或来源重排。
 }
 
 // GraphProjectionSource 供后台投递器扫描 PostgreSQL 权威待执行记录。
@@ -96,6 +108,11 @@ type GraphProjectionWorker struct {
 	Logger *slog.Logger          // 统一日志工厂的图谱记录器。
 }
 
+// TaskTimeout 返回由部署的模型时限推导出的 Asynq 总时限，给领取、投影及结算预留时间。
+func (w GraphProjectionWorker) TaskTimeout() time.Duration {
+	return w.Auth.graphModelTimeout + 15*time.Second
+}
+
 // Handle 仅消费尝试 UUID。返回大多为空，由数据库巡检重新投递失败或未完成的任务。
 func (w GraphProjectionWorker) Handle(ctx context.Context, task *asynq.Task) error {
 	var payload documentJob
@@ -106,7 +123,7 @@ func (w GraphProjectionWorker) Handle(ctx context.Context, task *asynq.Task) err
 	// 1. 在短事务中领取一个来源切片，失效的队列消息直接结束。
 	var work GraphWork
 	err := w.Auth.store.InWrite(ctx, func(tx Tx) (err error) {
-		work, err = tx.ClaimGraphProjection(ctx, payload.ID)
+		work, err = tx.ClaimGraphProjection(ctx, payload.ID, w.TaskTimeout()+5*time.Second)
 		return err
 	})
 	if errors.Is(err, ErrNotFound) || (err == nil && work.Chunk == "") {
@@ -116,28 +133,43 @@ func (w GraphProjectionWorker) Handle(ctx context.Context, task *asynq.Task) err
 		return w.failure(payload.ID, "claim_failed")
 	}
 	// 2. 有效来源调用当前绑定模型，过期来源只向 Neo4j 提交空证据。
-	bounded, cancel := context.WithTimeout(ctx, 25*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, w.Auth.graphModelTimeout+10*time.Second)
 	reason := w.project(bounded, work)
 	cancel()
-	next := now()
-	if reason == "source_changed" {
-		// 优先让已取代该任务的变更获得执行机会；旧租约不得推进游标。
-		next = next.Add(2 * time.Second)
-	} else if reason != "" {
+	retry := graphRetry(work, reason, now())
+	if reason != "" && reason != "source_changed" {
 		_ = w.failure(payload.ID, reason)
-		if reason == "budget_exhausted" {
-			next = next.Truncate(24 * time.Hour).Add(24 * time.Hour)
-		} else {
-			next = next.Add(time.Minute)
-		}
 	}
 	// 3. 只有当前租约可以确认进度。更新或取消已替换尝试时不会触碰新任务。
 	if err := w.Auth.store.InWrite(ctx, func(tx Tx) error {
-		return tx.FinishGraphProjection(ctx, work, next, reason)
+		return tx.FinishGraphProjection(ctx, work, retry)
 	}); err != nil {
 		return w.failure(payload.ID, "checkpoint_failed")
 	}
 	return nil
+}
+
+// graphRetry 接收当前切片、失败原因和 UTC 时钟，计算持久化的退避或暂停结果。
+func graphRetry(work GraphWork, code string, at time.Time) GraphRetry {
+	retry := GraphRetry{Code: code, NextAt: at, Failures: work.Failures}
+	// 1. 来源变化和预算等待无需消耗重试次数。
+	switch code {
+	case "":
+		return retry
+	case "source_changed":
+		retry.NextAt = at.Add(2 * time.Second)
+	case "budget_exhausted":
+		retry.NextAt = at.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	default:
+		// 2. 仍需抽取的切片最多尝试三次，清理任务始终保留可恢复性。
+		retry.NextAt = at.Add(time.Minute)
+		if work.VisibleFrom > 0 && strings.TrimSpace(work.Text) != "" {
+			retry.Failures = min(work.Failures+1, graphMaxAttempts)
+			retry.Paused = retry.Failures == graphMaxAttempts
+			retry.NextAt = at.Add(time.Minute << (retry.Failures - 1))
+		}
+	}
+	return retry
 }
 
 func (w GraphProjectionWorker) project(ctx context.Context, work GraphWork) string {
@@ -212,6 +244,12 @@ func graphFailure(err error) string {
 		return "model_credential_rejected"
 	case errors.Is(err, modelprovider.ErrLimited):
 		return "model_rate_limited"
+	case errors.Is(err, modelprovider.ErrGraphTruncated):
+		return "model_output_truncated"
+	case errors.Is(err, modelprovider.ErrGraphJSON):
+		return "model_json_invalid"
+	case errors.Is(err, modelprovider.ErrGraphEvidence):
+		return "model_evidence_invalid"
 	case errors.Is(err, modelprovider.ErrResponse):
 		return "model_response_invalid"
 	default:
@@ -318,7 +356,7 @@ func (w GraphProjectionWorker) Dispatch(ctx context.Context, source GraphProject
 		for _, id := range ids {
 			payload, _ := json.Marshal(documentJob{ID: id})
 			_, err := queue.EnqueueContext(bounded, asynq.NewTask(GraphProjectionTask, payload), asynq.Queue(GraphProjectionQueue),
-				asynq.Unique(36*time.Second), asynq.Timeout(30*time.Second), asynq.MaxRetry(0))
+				asynq.Unique(w.TaskTimeout()+6*time.Second), asynq.Timeout(w.TaskTimeout()), asynq.MaxRetry(0))
 			if err != nil && !errors.Is(err, asynq.ErrDuplicateTask) && ctx.Err() == nil {
 				_ = w.failure(id, "enqueue_failed")
 			}

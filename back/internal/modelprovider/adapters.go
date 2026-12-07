@@ -293,7 +293,10 @@ func emptyRerankUsage(usage *RerankUsage) bool {
 		usage.BilledInputTokens == nil && usage.BilledOutputTokens == nil && usage.SearchUnits == nil)
 }
 
-type chatAdapter struct{ cfg Config }
+type chatAdapter struct {
+	cfg   Config // 已绑定的模型及出站端点。
+	graph bool   // 图谱用途需要单独报告输出被截断。
+}
 
 func newTextChat(_ context.Context, cfg Config) (ChatProvider, error) {
 	if !validModel(cfg) || cfg.Dimensions != 0 {
@@ -377,6 +380,9 @@ func (c chatAdapter) complete(ctx context.Context, instruction string, content a
 		return "", usage, ErrResponse
 	}
 	choice := resp.Choices[0]
+	if choice.Finish == "length" && c.graph {
+		return "", usage, ErrGraphTruncated
+	}
 	if choice.Message.Refusal != "" || (choice.Finish != "" && choice.Finish != "stop") || !validText(choice.Message.Content, 64<<10) {
 		return "", usage, ErrResponse
 	}

@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 	"myai-knowledge/internal/credentialcrypt"
+	"myai-knowledge/internal/modelprovider"
 	"myai-knowledge/internal/modelruntime"
 )
 
@@ -34,6 +35,7 @@ type Service struct {
 	credentialVault   *credentialcrypt.Vault // Go 进程持有的可选版本化密钥环。
 	probeRuntime      *modelruntime.Runtime  // 在整个实例内共享的合成模型探测预算。
 	kbModelRuntime    *modelruntime.Runtime  // 知识库正文调用共享的出站预算和动态授权。
+	graphModelTimeout time.Duration          // 模型调用时限，同时用于计算图谱任务和租约时限。
 }
 
 // NewService wires the governance store and prepares a dummy verifier for unknown-account logins.
@@ -43,6 +45,15 @@ func NewService(store Store) (*Service, error) {
 
 // NewServiceWithVectorProfile 使用部署期唯一向量 Profile 初始化治理服务；空值保持向量能力关闭。
 func NewServiceWithVectorProfile(store Store, profileHash string, vaults ...*credentialcrypt.Vault) (*Service, error) {
+	var vault *credentialcrypt.Vault
+	if len(vaults) > 0 {
+		vault = vaults[0]
+	}
+	return NewServiceWithGraphTimeout(store, profileHash, vault, modelprovider.DefaultGraphTimeout)
+}
+
+// NewServiceWithGraphTimeout 接收存储、向量 Profile、可选密钥环和图谱时限，返回装配好的治理服务。
+func NewServiceWithGraphTimeout(store Store, profileHash string, vault *credentialcrypt.Vault, graphTimeout time.Duration) (*Service, error) {
 	// 1. 校验完整 SHA-256 身份，拒绝把维度或任意请求文本当作 Profile 标识。
 	if profileHash != "" {
 		decoded, err := hex.DecodeString(profileHash)
@@ -54,16 +65,13 @@ func NewServiceWithVectorProfile(store Store, profileHash string, vaults ...*cre
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{store: store, dummy: dummy, vectorProfileHash: profileHash}
-	if len(vaults) > 0 {
-		service.credentialVault = vaults[0]
-	}
+	service := &Service{store: store, dummy: dummy, vectorProfileHash: profileHash, credentialVault: vault, graphModelTimeout: graphTimeout}
 	if service.credentialVault != nil {
-		service.probeRuntime, err = modelruntime.New(credentialProbeGate{})
+		service.probeRuntime, err = modelruntime.NewWithGraphTimeout(credentialProbeGate{}, graphTimeout)
 		if err != nil {
 			return nil, err
 		}
-		service.kbModelRuntime, err = modelruntime.New(kbModelGate{})
+		service.kbModelRuntime, err = modelruntime.NewWithGraphTimeout(kbModelGate{}, graphTimeout)
 		if err != nil {
 			return nil, err
 		}

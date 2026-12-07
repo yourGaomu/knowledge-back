@@ -194,6 +194,9 @@ func (h *handler) registerDocuments(api *gin.RouterGroup) {
 	httpserver.Read(kb, "/versions/:version/chunks", h.documentChunks)
 	httpserver.Read(kb, "/versions/:version/original", h.documentOriginal)
 	kb.POST("/versions/:version/retry", h.retryDocument)
+	if h.graphProjectionEnabled() {
+		kb.POST("/versions/:version/graph/retry", h.retryDocumentGraph)
+	}
 	h.registerBatches(kb)
 	h.registerChunks(kb)
 }
@@ -626,6 +629,18 @@ func (h *handler) retryDocument(c *gin.Context) {
 		return
 	}
 	writeJSON(w, 202, versionDTO(v))
+}
+
+// retryDocumentGraph 接收空间、库和生效版本 UUID，无请求体；返回 202 及更新后的版本状态。
+// 仅目标库的有权编辑成员可重试失败且未在执行的任务。
+func (h *handler) retryDocumentGraph(c *gin.Context) {
+	w, r := c.Writer, c.Request
+	v, err := h.documents.RetryGraph(r.Context(), cookieSecret(r), docScope(c), c.Param("version"), requestID(r))
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, versionDTO(v))
 }
 
 func (h *handler) docDTO(d governance.Document) documentVO {

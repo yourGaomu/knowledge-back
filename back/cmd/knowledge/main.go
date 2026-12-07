@@ -168,7 +168,11 @@ func run(ctx context.Context, factory *logfactory.Factory) error {
 	if err := governanceStore.RequireVectorProfile(startup, vectorProfileHash, perKBVectorConfigured); err != nil {
 		return safeStartupError("核对知识库向量 Profile 与部署配置", err)
 	}
-	governanceService, err := governance.NewServiceWithVectorProfile(governanceStore, vectorProfileHash, credentialVault)
+	graphModelTimeout, err := graphModelTimeoutFromEnv()
+	if err != nil {
+		return err
+	}
+	governanceService, err := governance.NewServiceWithGraphTimeout(governanceStore, vectorProfileHash, credentialVault, graphModelTimeout)
 	if err != nil {
 		return safeStartupError("初始化治理服务", err)
 	}

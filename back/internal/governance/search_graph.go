@@ -223,10 +223,11 @@ func (s *SearchService) BrowseGraphEntities(ctx context.Context, secret string, 
 
 // GraphEvidencePage 包含经权威复核的关系证据及当前范围可使用的下一页。
 type GraphEvidencePage struct {
-	Items   []GraphMatch // 通过权威验证的关系与原文证据，允许为空页。
-	Next    *string      // 末页为空；空页仍可能有下一页。
-	Version string       // 限定文档时生效版本 UUID，未发布或整库浏览为空。
-	Status  string       // 限定文档时的抽取状态，整库浏览为空。
+	Items   []GraphMatch  // 通过权威验证的关系与原文证据，允许为空页。
+	Next    *string       // 末页为空；空页仍可能有下一页。
+	Version string        // 限定文档时生效版本 UUID，未发布或整库浏览为空。
+	Status  string        // 限定文档时的抽取状态，整库浏览为空。
+	Failure *GraphFailure // 限定文档且存在未恢复的失败时返回脱敏原因。
 }
 
 // BrowseGraph 接收已登录会话、空间/库和浏览参数，返回真实关系证据及游标。
@@ -253,7 +254,10 @@ func (s *SearchService) BrowseGraph(ctx context.Context, secret string, scope Do
 		before = snapshot
 		var err error
 		out.Version, out.Status, err = readGraphDocument(ctx, r, scope, f.Document)
-		return err
+		if err != nil {
+			return err
+		}
+		return out.readFailure(ctx, r, scope)
 	})
 	if err != nil || (f.Document != "" && out.Version == "") || before.graph[scope.KB].Sequence == 0 {
 		return out, err
@@ -287,6 +291,9 @@ func (s *SearchService) BrowseGraph(ctx context.Context, secret string, scope Do
 			return ErrSearchChanged
 		}
 		out.Status = status
+		if err := out.readFailure(ctx, r, scope); err != nil {
+			return err
+		}
 		if len(rows) == 0 {
 			return nil
 		}
@@ -309,6 +316,22 @@ func (s *SearchService) BrowseGraph(ctx context.Context, secret string, scope Do
 		return GraphEvidencePage{}, err
 	}
 	return out, nil
+}
+
+// readFailure 读取当前已核权文档失败原因，浏览整库或当前状态正常时省略。
+func (p *GraphEvidencePage) readFailure(ctx context.Context, r KBReader, scope DocumentScope) error {
+	p.Failure = nil
+	if p.Version == "" || (p.Status != "failed" && p.Status != "budget_exceeded") {
+		return nil
+	}
+	failure, err := r.GraphFailure(ctx, scope, p.Version)
+	if err != nil {
+		return err
+	}
+	if failure.Code != "" {
+		p.Failure = &failure
+	}
+	return nil
 }
 
 func readGraphDocument(ctx context.Context, r KBReader, scope DocumentScope, id string) (string, string, error) {

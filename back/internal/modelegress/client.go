@@ -52,9 +52,11 @@ type Config struct {
 	Operation    string         // 绑定的唯一相对协议操作。
 	InternalNets []netip.Prefix // 外部端点为空，内部端点为平台批准的内网网段。
 	Authorize    Authorize      // 每次请求重读授权和凭证；错误时禁止 DNS 及网络请求。
+	Timeout      time.Duration  // 受信部署指定的 HTTP 总时限；零值使用默认时限。
 }
 
 type Endpoint struct {
+	timeout   time.Duration                                               // 本用途的 HTTP 总时限。
 	roots     *x509.CertPool                                              // 为空时使用系统信任链；隔离测试注入本地 CA。
 	url       url.URL                                                     // 绑定后的完整操作 URL，保留 TLS 原主机名。
 	operation string                                                      // 此对象仅可发出的相对操作路径。
@@ -74,6 +76,12 @@ func New(cfg Config) (*Endpoint, error) {
 		!pathPattern.MatchString("/"+cfg.Operation) || cfg.Authorize == nil {
 		return nil, ErrConfig
 	}
+	if cfg.Timeout < 0 {
+		return nil, ErrConfig
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = requestDeadline
+	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
@@ -91,7 +99,7 @@ func New(cfg Config) (*Endpoint, error) {
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/") + "/" + cfg.Operation
 	d := &net.Dialer{Timeout: 4 * time.Second}
-	return &Endpoint{url: *u, operation: cfg.Operation, port: port, nets: slices.Clone(cfg.InternalNets), authorize: cfg.Authorize,
+	return &Endpoint{url: *u, operation: cfg.Operation, port: port, nets: slices.Clone(cfg.InternalNets), authorize: cfg.Authorize, timeout: cfg.Timeout,
 		lookup: net.DefaultResolver.LookupNetIP, dial: d.DialContext}, nil
 }
 
@@ -100,7 +108,7 @@ func (e *Endpoint) PostJSON(ctx context.Context, operation string, input, output
 	if operation != e.operation {
 		return ErrDenied
 	}
-	bounded, cancel := context.WithTimeout(ctx, requestDeadline)
+	bounded, cancel := context.WithTimeout(ctx, e.timeout)
 	defer cancel()
 	// 1. 先准备有界请求；紧接着读取当前授权，失败不访问端点。
 	body, err := json.Marshal(input)

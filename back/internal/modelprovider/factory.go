@@ -37,6 +37,8 @@ const (
 	Graph  Capability = "graph_extraction"
 )
 
+const DefaultGraphTimeout = 60 * time.Second // 图谱抽取默认的单次模型调用上限。
+
 // Protocol 描述注册的能力契约及唯一外发操作，不包含端点地址或凭证。
 type Protocol struct {
 	Version   int    // 本地适配契约版本，不等同于厂商 API 路径版本。
@@ -287,6 +289,11 @@ type Factories struct {
 
 // NewFactories 注册 V1 协议，构造器不发出探测或其他网络请求。
 func NewFactories() (f Factories, err error) {
+	return NewFactoriesWithGraphTimeout(DefaultGraphTimeout)
+}
+
+// NewFactoriesWithGraphTimeout 按给定图谱时限注册能力，返回工厂集合或注册错误。
+func NewFactoriesWithGraphTimeout(graphTimeout time.Duration) (f Factories, err error) {
 	f.protocols = make(map[protocolKey]Protocol)
 	if f.Embedding, err = registry.New(register(&f, Embed, OpenAIEmbeddings, EmbeddingsOperation, newEmbeddings)); err != nil {
 		return Factories{}, err
@@ -303,12 +310,14 @@ func NewFactories() (f Factories, err error) {
 	if f.Vision, err = registry.New(register(&f, Vision, OpenAIMultimodalChat, ChatOperation, newVision)); err != nil {
 		return Factories{}, err
 	}
-	if f.Graph, err = registry.New(register(&f, Graph, OpenAIChat, ChatOperation, func(_ context.Context, cfg Config) (GraphExtractor, error) {
+	graph := register(&f, Graph, OpenAIChat, ChatOperation, func(_ context.Context, cfg Config) (GraphExtractor, error) {
 		if !validModel(cfg) || cfg.Dimensions != 0 {
 			return nil, ErrConfig
 		}
-		return chatExtractor{chat: chatAdapter{cfg: cfg}}, nil
-	})); err != nil {
+		return chatExtractor{chat: chatAdapter{cfg: cfg, graph: true}}, nil
+	})
+	graph.Spec.Limits.Timeout = graphTimeout
+	if f.Graph, err = registry.New(graph); err != nil {
 		return Factories{}, err
 	}
 	return f, nil

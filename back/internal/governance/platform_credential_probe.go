@@ -215,6 +215,14 @@ func credentialProbeResult(started time.Time, err error) CredentialCheck {
 		result.Code, result.Message = ErrEgressNotAuthorized.Error(), "外发权限或目的地址未获批准"
 	case errors.Is(err, modelprovider.ErrLimited):
 		result.Code, result.Message = ErrModelProbeBusy.Error(), "模型端点暂时限流"
+	case errors.Is(err, context.DeadlineExceeded):
+		result.Code, result.Message = "model_timeout", "模型请求在时限内未完成"
+	case errors.Is(err, modelprovider.ErrGraphTruncated):
+		result.Code, result.Message = graphFailure(err), "模型输出被截断，请检查模型的输出长度限制"
+	case errors.Is(err, modelprovider.ErrGraphJSON):
+		result.Code, result.Message = graphFailure(err), "模型没有输出约定的 JSON 数组"
+	case errors.Is(err, modelprovider.ErrGraphEvidence):
+		result.Code, result.Message = graphFailure(err), "输出的图谱证据无法在合成原文中核验"
 	default:
 		result.Code, result.Message = ErrModelProbeFailed.Error(), "模型连接验证失败，请检查端点与测试模型"
 	}

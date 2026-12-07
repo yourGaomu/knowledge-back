@@ -169,6 +169,9 @@ func (h *handler) scope(c *gin.Context) {
 		timeout = 50 * time.Second
 	} else if strings.HasSuffix(c.FullPath(), "/documents/text") {
 		timeout = 25 * time.Second
+	} else if path := c.FullPath(); c.Request.Method == http.MethodPost && (strings.HasSuffix(path, "/credentials") ||
+		strings.HasSuffix(path, "/credentials/:credential/rotate") || strings.HasSuffix(path, "/credentials/:credential/verify") || strings.HasSuffix(path, "/shared-credential/verify")) {
+		timeout = 72 * time.Second // 给图谱合成探测和结果归档留出时间。
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()

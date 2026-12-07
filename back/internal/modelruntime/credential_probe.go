@@ -57,8 +57,17 @@ func (r *Runtime) ProbeCredential(ctx context.Context, binding Binding, capabili
 		if err != nil {
 			return err
 		}
-		_, err = provider.Extract(ctx, "Northwind is located in Test City.")
-		return err
+		// 2. 使用含明确关系的中文合成样例，空数组不能证明模型能完成抽取。
+		result, err := provider.Extract(ctx, "北辰公司总部位于海棠市。")
+		if err != nil {
+			return err
+		}
+		for _, fact := range result.Facts {
+			if fact.Subject == "北辰公司" && fact.Object == "海棠市" {
+				return nil
+			}
+		}
+		return modelprovider.ErrGraphEvidence
 	default:
 		return modelprovider.ErrConfig
 	}

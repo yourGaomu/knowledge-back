@@ -28,7 +28,7 @@ func (t txStore) KBGraphSettings(ctx context.Context, scope governance.DocumentS
 
 // SaveKBGraphSettings 更新库设置和同一事务内的图谱待同步版本。版本不匹配时返回稳定错误。
 func (t txStore) SaveKBGraphSettings(ctx context.Context, scope governance.DocumentScope, settings governance.KBGraphSettings, expected int64) error {
-	// 1. 显式禁用会解绑凭证。设置版本作为后续图谱读取与抽取的边界。
+	// 1. 保存图谱抽取设置；显式禁用时同时解除凭证绑定。
 	var endpoint, version, credential, model any
 	if b := settings.Binding; b != nil {
 		endpoint, version, credential, model = b.EndpointID, b.EndpointVersion, b.CredentialID, b.ModelID
@@ -46,7 +46,15 @@ func (t txStore) SaveKBGraphSettings(ctx context.Context, scope governance.Docum
 	if result.RowsAffected != 1 {
 		return governance.ErrKBSettingsStale
 	}
-	// 2. 启用或换绑时追补当前可见版本；禁用时也覆盖已撤下但仍待清理的现行版本。
+	// 2. 同步知识库公开通道状态，供前端入口和搜索能力检查使用。
+	result = db.Exec(`UPDATE knowledge_bases SET graph=? WHERE space_id=? AND id=?`, settings.Enabled, scope.Space, scope.KB)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return governance.ErrNotFound
+	}
+	// 3. 启用或换绑时追补当前可见版本；禁用时也覆盖已撤下但仍待清理的现行版本。
 	return db.Exec(`SELECT knowledge_mark_graph_projection(v.id,0) FROM knowledge_document_versions v
 	    JOIN knowledge_documents d ON d.id=v.document_id
 	    WHERE v.space_id=? AND v.kb_id=? AND v.published_seq IS NOT NULL AND v.superseded_seq IS NULL
@@ -68,7 +76,7 @@ const graphScopeActive = `(k.status='active' AND s.status='active')`
 // PendingGraphProjections 接收扫描上限并返回可领取的尝试 UUID；暂停库的抽取在恢复后可继续领取。
 func (s Store) PendingGraphProjections(ctx context.Context, limit int) (ids []string, err error) {
 	err = s.DB.WithContext(ctx).Raw(`SELECT p.attempt_id`+graphProjectionSource+`
-	    WHERE p.next_at<=now() AND (p.lease_until IS NULL OR p.lease_until<=now())
+	    WHERE NOT p.paused AND p.next_at<=now() AND (p.lease_until IS NULL OR p.lease_until<=now())
 	      AND (NOT `+graphVersionActive+` OR `+graphScopeActive+` OR EXISTS (
 	        SELECT 1 FROM knowledge_document_chunks c WHERE c.version_id=v.id AND c.ordinal=p.ordinal AND c.disabled_code IS NOT NULL))
 	    ORDER BY p.next_at,p.attempt_id LIMIT ?`, limit).Scan(&ids).Error
@@ -76,12 +84,12 @@ func (s Store) PendingGraphProjections(ctx context.Context, limit int) (ids []st
 }
 
 // ClaimGraphProjection 按尝试 UUID 在治理写事务中领取下一个来源切片，无任务时返回 ErrNotFound。
-func (t txStore) ClaimGraphProjection(ctx context.Context, id string) (job governance.GraphWork, err error) {
+func (t txStore) ClaimGraphProjection(ctx context.Context, id string, leaseTTL time.Duration) (job governance.GraphWork, err error) {
 	// 1. 只由已持久化的尝试解析目标；旧投递和有效租约不重复领取。
 	lease := uuid.NewString()
 	db := t.db.WithContext(ctx)
-	update := db.Exec(`UPDATE knowledge_graph_projections SET lease_id=?,lease_until=now()+interval '35 seconds' WHERE attempt_id=?
-	    AND next_at<=now() AND (lease_until IS NULL OR lease_until<=now())`, lease, id)
+	update := db.Exec(`UPDATE knowledge_graph_projections SET lease_id=?,lease_until=now()+?*interval '1 second' WHERE attempt_id=?
+	    AND NOT paused AND next_at<=now() AND (lease_until IS NULL OR lease_until<=now())`, lease, leaseTTL.Seconds(), id)
 	if update.Error != nil {
 		return job, update.Error
 	}
@@ -104,14 +112,14 @@ func (t txStore) GraphProjection(ctx context.Context, id, lease string) (job gov
 	err = t.db.WithContext(ctx).Raw(`SELECT v.space_id,v.kb_id,v.id,p.epoch,g.settings_version,c.id,c.ordinal,c.revision,
 	    CASE WHEN `+current+` THEN v.published_seq ELSE 0 END,
 	    CASE WHEN `+current+` AND `+graphScopeActive+` THEN COALESCE(c.edited_body,c.body) ELSE '' END,
-	    p.ordinal>0 OR c.ordinal>=v.chunk_count,`+graphScopeActive+`
+	    p.ordinal>0 OR c.ordinal>=v.chunk_count,`+graphScopeActive+`,p.failure_count
 	    `+graphProjectionSource+` JOIN LATERAL (
 	      SELECT x.id,x.ordinal,x.revision,x.disabled_code,x.edited_body,x.body FROM knowledge_document_chunks x
 	      WHERE x.version_id=v.id AND x.ordinal>=CASE WHEN p.ordinal>0 THEN p.ordinal ELSE p.acknowledged_ordinal+1 END
 	        AND (p.ordinal=0 OR x.ordinal=p.ordinal) ORDER BY x.ordinal LIMIT 1
 	    ) c ON TRUE WHERE p.attempt_id=? AND p.lease_id=? AND p.lease_until>now()`, id, lease).Row().Scan(
 		&job.Scope.Space, &job.Scope.KB, &job.Version, &job.Epoch, &job.SettingsVersion, &job.Chunk, &job.Ordinal, &job.Revision,
-		&job.VisibleFrom, &job.Text, &job.Last, &job.Active)
+		&job.VisibleFrom, &job.Text, &job.Last, &job.Active, &job.Failures)
 	if err != nil {
 		return governance.GraphWork{}, notFound(err)
 	}
@@ -119,20 +127,35 @@ func (t txStore) GraphProjection(ctx context.Context, id, lease string) (job gov
 }
 
 // FinishGraphProjection 仅允许匹配来源纪元和租约的任务确认，失败时保存重试时间和脱敏原因。
-func (t txStore) FinishGraphProjection(ctx context.Context, job governance.GraphWork, at time.Time, reason string) error {
+func (t txStore) FinishGraphProjection(ctx context.Context, job governance.GraphWork, retry governance.GraphRetry) error {
 	db := t.db.WithContext(ctx)
 	// 1. 先处理退避，保留原游标。源事务可用新 UUID 替换此任务。
-	if reason != "" {
-		return db.Exec(`UPDATE knowledge_graph_projections SET lease_id=NULL,lease_until=NULL,next_at=?,failure_code=?
-	        WHERE attempt_id=? AND epoch=? AND lease_id=? AND lease_until>now()`, at, reason, job.ID, job.Epoch, job.Lease).Error
+	if retry.Code != "" {
+		return db.Exec(`UPDATE knowledge_graph_projections SET lease_id=NULL,lease_until=NULL,next_at=?,failure_code=?,failure_count=?,paused=?
+	        WHERE attempt_id=? AND epoch=? AND lease_id=? AND lease_until>now()`, retry.NextAt, retry.Code, retry.Failures, retry.Paused, job.ID, job.Epoch, job.Lease).Error
 	}
 	if job.Last {
 		return db.Exec(`DELETE FROM knowledge_graph_projections WHERE attempt_id=? AND epoch=? AND lease_id=? AND lease_until>now()`,
 			job.ID, job.Epoch, job.Lease).Error
 	}
 	// 2. 已确认的扫描推进一个切片，后续执行从游标续跑。
-	return db.Exec(`UPDATE knowledge_graph_projections SET acknowledged_ordinal=?,next_at=now(),lease_id=NULL,lease_until=NULL,failure_code=''
+	return db.Exec(`UPDATE knowledge_graph_projections SET acknowledged_ordinal=?,next_at=now(),lease_id=NULL,lease_until=NULL,failure_code='',failure_count=0
 	    WHERE attempt_id=? AND epoch=? AND lease_id=? AND lease_until>now()`, job.Ordinal, job.ID, job.Epoch, job.Lease).Error
+}
+
+// ResumeGraphProjection 重新排队指定库内生效版本的失败任务，保留来源纪元和已确认游标。
+// 入参为空间、库和版本 UUID；出参是实际重排的行数或持久化错误。当日预算仍由 Worker 检查。
+func (t txStore) ResumeGraphProjection(ctx context.Context, scope governance.DocumentScope, id string) (int64, error) {
+	// 1. 仅恢复失败且没有有效租约的任务。换掉队列标识，避免旧投递占用去重窗口。
+	result := t.db.WithContext(ctx).Exec(`UPDATE knowledge_graph_projections p SET attempt_id=gen_random_uuid(),
+	    next_at=now(),lease_id=NULL,lease_until=NULL,failure_code='',failure_count=0,paused=false
+	    FROM knowledge_document_versions v JOIN knowledge_documents d ON d.id=v.document_id
+	    JOIN knowledge_bases k ON (k.space_id,k.id)=(v.space_id,v.kb_id)
+	    JOIN knowledge_kb_graph_settings g ON (g.space_id,g.kb_id)=(v.space_id,v.kb_id)
+	    WHERE p.version_id=v.id AND v.space_id=? AND v.kb_id=? AND v.id=? AND `+graphVersionActive+`
+	      AND p.failure_code NOT IN ('','source_changed','budget_exhausted') AND (p.lease_until IS NULL OR p.lease_until<=now())`,
+		scope.Space, scope.KB, id)
+	return result.RowsAffected, result.Error
 }
 
 // ReserveGraphBudget 在同一事务计入空间与知识库两级 UTC 日用量，失败回滚整次预留。
@@ -205,6 +228,19 @@ func (t txStore) FinishGraphModelCall(ctx context.Context, work governance.Graph
 		VALUES(NULL,'system','graph_worker',?,?,?,'kb.graph.call',?,'chunk',?,
 			jsonb_strip_nulls(jsonb_build_object('call_id',?::uuid,'code',NULLIF(?,''),'input_tokens',?::bigint,'output_tokens',?::bigint)))`,
 		work.Scope.Space, work.Scope.KB, work.ID, work.Chunk, out.Outcome, work.Lease, out.Code, input, output).Error
+}
+
+// GraphFailure 按空间、库和已授权版本返回可公开的错误与暂停标记，无失败时返回零值。
+func (t txStore) GraphFailure(ctx context.Context, scope governance.DocumentScope, id string) (out governance.GraphFailure, err error) {
+	// 1. 优先返回已经暂停的任务，从当前版本内读取失败码及重试状态。
+	err = t.db.WithContext(ctx).Raw(`SELECT p.failure_code,p.paused FROM knowledge_graph_projections p
+	    JOIN knowledge_document_versions v ON v.id=p.version_id
+	    WHERE v.space_id=? AND v.kb_id=? AND v.id=? AND p.failure_code NOT IN ('','source_changed')
+	    ORDER BY (p.failure_code='budget_exhausted') DESC,p.paused DESC,p.next_at DESC,p.ordinal LIMIT 1`, scope.Space, scope.KB, id).Row().Scan(&out.Code, &out.Paused)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
 }
 
 // GraphStatusSummary 返回库中生效版本的图谱状态汇总。未发布文档归为 disabled，用量按 UTC 日读取。

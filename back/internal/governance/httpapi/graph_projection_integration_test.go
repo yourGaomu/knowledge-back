@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,6 +87,7 @@ func TestPostgresGraphProjectionLifecycle(t *testing.T) {
 	admin, _ := acceptNewMember(t, f.h, issueMember(t, f.h, f.space, &f.owner, "graph-admin@example.test", "admin").URL, "admin")
 	expect(t, call(h, "PUT", path, enable, &admin, origin), 404, "not_found")
 	expect(t, call(h, "PUT", path, enable, &f.owner, origin), 200, `"version":2`)
+	expect(t, call(h, "GET", kb, "", &f.owner, ""), 200, `"graph":true`)
 	expect(t, call(h, "GET", kb+"/documents?graph_status=pending", "", &f.owner, ""), 200, doc)
 	expect(t, call(h, "PUT", path, enable, &f.owner, origin), 409, "stale_settings_version")
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_model_credential_kb_bindings WHERE space_id=? AND kb_id=? AND credential_id=?`, scope.Space, scope.KB, binding.CredentialID)
@@ -129,6 +131,28 @@ func TestPostgresGraphProjectionLifecycle(t *testing.T) {
 	expect(t, call(h, "GET", kb+"/documents/"+doc, "", &f.owner, ""), 200, `"graph_status":"failed"`)
 	assertCount(t, f.ctx, f.store.DB, 2, `SELECT count(*) FROM knowledge_graph_daily_usage WHERE calls=1`)
 	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_graph_model_calls WHERE space_id=? AND kb_id=?`, scope.Space, scope.KB)
+	// 2.2 连续失败后停投；未授权不能重试，修正配置后由显式操作恢复同一切片。
+	for range 2 {
+		f.exec(t, `UPDATE knowledge_graph_projections SET next_at=now() WHERE attempt_id=?`, first)
+		run(first)
+	}
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_graph_projections WHERE attempt_id=? AND paused AND failure_count=3 AND acknowledged_ordinal=0`, first)
+	f.exec(t, `UPDATE knowledge_graph_projections SET next_at=now() WHERE attempt_id=?`, first)
+	ids, err := f.store.PendingGraphProjections(f.ctx, 10)
+	if err != nil || slices.Contains(ids, first) {
+		t.Fatalf("暂停任务不应参与自动投递：%v", err)
+	}
+	run(first)
+	retryPath := kb + "/versions/" + version + "/graph/retry"
+	expect(t, call(h, "POST", retryPath, "", &f.owner, origin), 403, "egress_not_authorized")
+	approve(true)
+	expect(t, call(h, "POST", retryPath, "", &admin, origin), 404, "not_found")
+	expect(t, call(h, "POST", retryPath, "", &f.owner, origin), 202, `"graph_status":"pending"`)
+	expect(t, call(h, "POST", retryPath, "", &f.owner, origin), 409, "version_state_conflict")
+	if get(version, 0) == first {
+		t.Fatal("重试仍沿用旧的队列标识")
+	}
+	assertCount(t, f.ctx, f.store.DB, 1, `SELECT count(*) FROM knowledge_graph_projections WHERE version_id=? AND NOT paused AND failure_count=0 AND acknowledged_ordinal=0`, version)
 	var chunk string
 	if err := f.store.DB.WithContext(f.ctx).Raw(`SELECT id FROM knowledge_document_chunks WHERE version_id=? AND ordinal=2`, version).Row().Scan(&chunk); err != nil {
 		t.Fatal(err)
@@ -156,6 +180,7 @@ func TestPostgresGraphProjectionLifecycle(t *testing.T) {
 	assertCount(t, f.ctx, f.store.DB, 0, `SELECT count(*) FROM knowledge_graph_projections WHERE version_id=?`, version)
 	// 4. 停用图谱会解绑并对仍保留的来源登记清理。
 	expect(t, call(h, "PUT", path, `{"expected_settings_version":2,"enabled":false}`, &f.owner, origin), 200, `"binding":null`)
+	expect(t, call(h, "GET", kb, "", &f.owner, ""), 200, `"graph":false`)
 	assertCount(t, f.ctx, f.store.DB, 0, `SELECT count(*) FROM knowledge_model_credential_kb_bindings WHERE space_id=? AND kb_id=? AND credential_id=?`, scope.Space, scope.KB, binding.CredentialID)
 	_ = get(version, 0)
 	// 5. 发布替换时同时登记旧版清理和新版本抽取。恢复使用新的发布序号，删除只允许清理。
@@ -432,6 +457,9 @@ func verifyLiveGraphRead(t *testing.T, f publicationFixture, scope governance.Do
 	expect(t, call(h, "GET", base+"/graph/evidence?relation_id="+first.Items[0].Relation, "", &f.owner, ""), 200, first.Items[0].Relation)
 	expect(t, call(h, "GET", base+"/documents/"+doc+"/graph/evidence", "", &f.owner, ""), 200, `"graph_status":"pending"`)
 	expect(t, call(h, "GET", base+"/documents/"+uuid.NewString()+"/graph/evidence", "", &f.owner, ""), 404, "not_found")
+	f.exec(t, `UPDATE knowledge_graph_projections SET failure_code='model_json_invalid',failure_count=3,paused=true WHERE version_id=?`, version)
+	expect(t, call(h, "GET", base+"/documents/"+doc+"/graph/evidence", "", &f.owner, ""), 200, `"graph_failure":{"code":"model_json_invalid","paused":true}`)
+	f.exec(t, `UPDATE knowledge_graph_projections SET failure_code='',failure_count=0,paused=false WHERE version_id=?`, version)
 	remove := work
 	remove.Epoch++
 	remove.VisibleFrom, remove.Facts, remove.Text = 0, nil, ""

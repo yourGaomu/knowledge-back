@@ -90,3 +90,47 @@ func (s *Service) UpdateKBGraphSettings(ctx context.Context, secret string, scop
 	})
 	return
 }
+
+// RetryGraph 将当前生效版本的失败图谱任务重新排队，沿用已确认的切片游标。
+// 入参为浏览器会话、空间和库、版本与请求 UUID；出参为更新后的版本状态或权限/状态错误。
+func (s *DocumentService) RetryGraph(ctx context.Context, secret string, scope DocumentScope, versionID, requestID string) (out DocumentVersion, err error) {
+	if !kbUUID(versionID) {
+		return out, ErrNotFound
+	}
+	err = s.write(ctx, secret, scope, false, func(tx Tx, actor User) error {
+		// 1. 读取当前作用域的版本，只允许重试仍生效且已经失败的抽取。
+		version, err := tx.DocumentVersion(ctx, scope, versionID)
+		if err != nil {
+			return err
+		}
+		if version.GraphStatus != "failed" {
+			return ErrDocumentState
+		}
+		// 1.1 先复核当前凭证与外发授权，防止错误配置重新进入自动重试。
+		settings, err := tx.KBGraphSettings(ctx, scope)
+		if err != nil {
+			return err
+		}
+		if !settings.Enabled || settings.Binding == nil {
+			return ErrDocumentState
+		}
+		if _, _, err := resolveKBModel(ctx, tx, scope.Space, *settings.Binding, string(modelruntime.Graph), true, false); err != nil {
+			return err
+		}
+		count, err := tx.ResumeGraphProjection(ctx, scope, version.ID)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return ErrDocumentState
+		}
+		// 2. 返回准确的当前状态，并在重排事务中记录操作。
+		out, err = tx.DocumentVersion(ctx, scope, version.ID)
+		if err != nil {
+			return err
+		}
+		return tx.AuditKB(ctx, actor.ID, scope.Space, scope.KB, requestID, "doc.graph.retry", version.ID,
+			map[string]any{"resumed_tasks": count})
+	})
+	return
+}

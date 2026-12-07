@@ -6,6 +6,14 @@ import "context"
 type GraphStatusReader interface {
 	// GraphStatusSummary 接收空间与知识库 UUID，返回当前各状态文档数及今日已预留的本库用量。
 	GraphStatusSummary(context.Context, DocumentScope) (GraphStatusSummary, error)
+	// GraphFailure 按已核权的生效版本读取最近的脱敏错误及暂停标记；没有失败时返回空值。
+	GraphFailure(context.Context, DocumentScope, string) (GraphFailure, error)
+}
+
+// GraphFailure 是图谱证据页可以展示的脱敏任务状态。
+type GraphFailure struct {
+	Code   string `json:"code"`   // 稳定的脱敏失败码。
+	Paused bool   `json:"paused"` // 自动重试已用尽，等待重新排队。
 }
 
 // GraphStatusSummary 只统计 PostgreSQL 可确认的文档状态与用量。

@@ -7,12 +7,24 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/graphsearch"
 	"myai-knowledge/internal/healthcheck"
+	"myai-knowledge/internal/modelprovider"
 	"myai-knowledge/internal/registry"
 )
+
+// graphModelTimeoutFromEnv 返回部署设置的抽取时限，缺省 60 秒，非法值返回配置错误。
+func graphModelTimeoutFromEnv() (time.Duration, error) {
+	const key = "KNOWLEDGE_GRAPH_MODEL_TIMEOUT_SECONDS"
+	value, err := strconv.Atoi(getEnv(key, strconv.Itoa(int(modelprovider.DefaultGraphTimeout/time.Second))))
+	if err != nil || value < 15 || value > 65 {
+		return 0, errors.New(key + " 必须为 15 至 65 秒")
+	}
+	return time.Duration(value) * time.Second, nil
+}
 
 // configureGraphProjection 读取运维配置并装配图谱投影。全部连接参数留空时返回关闭状态。
 // 参数为启动上下文、治理服务、正式发布状态和专用日志器；返回 Worker、探针及脱敏运行指标。

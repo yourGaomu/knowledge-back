@@ -29,10 +29,11 @@ type graphQueryEvidence struct {
 }
 
 type graphEvidencePageVO struct {
-	Items      []graphQueryEvidence `json:"items"`                  // 权威来源复核后的关系证据。
-	NextCursor *string              `json:"next_cursor"`            // 继续浏览时传回，末页为 null。
-	Version    string               `json:"version_id,omitempty"`   // 查询文档时当前生效版本。
-	Status     string               `json:"graph_status,omitempty"` // 查询文档时当前任务状态。
+	Items      []graphQueryEvidence     `json:"items"`                   // 权威来源复核后的关系证据。
+	NextCursor *string                  `json:"next_cursor"`             // 继续浏览时传回，末页为 null。
+	Version    string                   `json:"version_id,omitempty"`    // 查询文档时当前生效版本。
+	Status     string                   `json:"graph_status,omitempty"`  // 查询文档时当前任务状态。
+	Failure    *governance.GraphFailure `json:"graph_failure,omitempty"` // 查询当前文档失败时的脱敏原因和暂停标记。
 }
 
 func (h *handler) graphBrowseEnabled() bool {
@@ -89,7 +90,7 @@ func (h *handler) graphEvidenceList(c *gin.Context) {
 		h.fail(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, graphEvidencePageVO{Items: graphEvidenceDTOs(page.Items), NextCursor: page.Next, Version: page.Version, Status: page.Status})
+	writeJSON(w, http.StatusOK, graphEvidencePageVO{Items: graphEvidenceDTOs(page.Items), NextCursor: page.Next, Version: page.Version, Status: page.Status, Failure: page.Failure})
 }
 
 // graphEntityList 接收库路径、可选规范名或别名子串、游标与页长，返回由当前来源支撑的实体分页。

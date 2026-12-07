@@ -242,13 +242,14 @@ func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 	f := factories(t)
 	text := "说明：公司甲（Company A）批准制度乙。"
 	answer := `[{"subject":"公司甲","predicate":"批准","object":"制度乙","subject_aliases":["Company A"],"object_aliases":[],"evidence":"公司甲（Company A）批准制度乙"}]`
+	finish := "stop"
 	endpoint := fakeEndpoint(func(_ context.Context, operation string, input, output any) error {
 		request := input.(chatRequest)
 		if operation != "chat/completions" || request.Stream || request.Messages[0].Role != "system" || request.Messages[1] != (message{Role: "user", Content: text}) || request.Messages[0].Content == text {
 			t.Fatal("抽取请求未分离受信指令和文档正文")
 		}
 		resp := output.(*chatResponse)
-		resp.Choices = []chatChoice{{Finish: "stop"}}
+		resp.Choices = []chatChoice{{Finish: finish}}
 		resp.Choices[0].Message.Content = answer
 		resp.Usage = json.RawMessage(`{"prompt_tokens":41,"completion_tokens":12,"total_tokens":53}`)
 		return nil
@@ -273,12 +274,20 @@ func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 		t.Fatalf("证据的 Unicode 范围或用量不正确：%v", err)
 	}
 	answer = strings.Replace(answer, "Company A", "not present", 1)
-	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || !errors.Is(err, ErrResponse) {
+	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || !errors.Is(err, ErrGraphEvidence) {
 		t.Fatalf("没有原文出处的别名未拒绝：%v", err)
 	}
 	answer = strings.ReplaceAll(answer, "批准制度乙", "拒绝制度乙")
-	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || result.Usage == nil || !errors.Is(err, ErrResponse) {
+	if result, err := graph.Extract(t.Context(), text); result.Facts != nil || result.Usage == nil || !errors.Is(err, ErrGraphEvidence) {
 		t.Fatalf("无效原文证据未拒绝或供应商用量丢失：%v", err)
+	}
+	answer = "不是 JSON"
+	if result, err := graph.Extract(t.Context(), text); result.Usage == nil || !errors.Is(err, ErrGraphJSON) {
+		t.Fatalf("缺少图谱 JSON 错误分类或用量：%v", err)
+	}
+	finish = "length"
+	if result, err := graph.Extract(t.Context(), text); result.Usage == nil || !errors.Is(err, ErrGraphTruncated) {
+		t.Fatalf("缺少图谱截断错误分类或用量：%v", err)
 	}
 }
 
