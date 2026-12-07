@@ -291,6 +291,48 @@ func TestChatAndGraphFactoriesUseSeparateRolesAndVerifyEvidence(t *testing.T) {
 	}
 }
 
+// TestGraphEvidenceMapsProviderLineWrapToExactSource 验证模型重排 PDF 折行后仍映射到原文。
+func TestGraphEvidenceMapsProviderLineWrapToExactSource(t *testing.T) {
+	f := factories(t)
+	inputText := "说明：传输控制协议（Transmission\nControl Protocol，TCP）用于传输。"
+	originalEvidence := "传输控制协议（Transmission\nControl Protocol，TCP）"
+	answer := `[{"subject":"传输控制协议","predicate":"英文名称","object":"TCP","subject_aliases":["Transmission Control Protocol"],"object_aliases":[],"evidence":"传输控制协议（Transmission Control Protocol，TCP）"}]`
+	endpoint := fakeEndpoint(func(_ context.Context, operation string, input, output any) error {
+		request := input.(chatRequest)
+		if operation != ChatOperation || request.Messages[1] != (message{Role: "user", Content: inputText}) {
+			t.Fatal("图谱模型请求未保留解析器提供的原文")
+		}
+		response := output.(*chatResponse)
+		response.Choices = []chatChoice{{Finish: "stop"}}
+		response.Choices[0].Message.Content = answer
+		return nil
+	})
+	graph, err := f.Graph.Build(t.Context(), OpenAIChat, Config{Endpoint: endpoint, Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. 模型证据里的空格可对应 PDF 解析正文中的换行，但写入结果必须使用原文及原文坐标。
+	extraction, err := graph.Extract(t.Context(), inputText)
+	start := utf8.RuneCountInString(inputText[:strings.Index(inputText, "传输控制协议")])
+	if err != nil || len(extraction.Facts) != 1 || extraction.Facts[0].Evidence != originalEvidence ||
+		extraction.Facts[0].StartRune != start || extraction.Facts[0].EndRune != start+utf8.RuneCountInString(originalEvidence) {
+		t.Fatalf("折行证据没有映射回原文：%+v / %v", extraction.Facts, err)
+	}
+	if !reflect.DeepEqual(extraction.Facts[0].SubjectAliases, []string{"Transmission Control Protocol"}) {
+		t.Fatalf("原文支持的跨行别名没有保留：%v", extraction.Facts[0].SubjectAliases)
+	}
+	// 2. 证据内容发生非空白变化时仍拒绝；不同空白形态重复出现时也拒绝歧义定位。
+	answer = strings.Replace(answer, "Control Protocol，TCP", "Control Protocol，UDP", 1)
+	if _, err := graph.Extract(t.Context(), inputText); !errors.Is(err, ErrGraphEvidence) {
+		t.Fatalf("非空白字符被改写的证据未拒绝：%v", err)
+	}
+	answer = strings.Replace(answer, "Control Protocol，UDP", "Control Protocol，TCP", 1)
+	inputText += " / " + strings.ReplaceAll(originalEvidence, "\n", " ")
+	if _, err := graph.Extract(t.Context(), inputText); !errors.Is(err, ErrGraphEvidence) {
+		t.Fatalf("可匹配到多个原文位置的证据未拒绝：%v", err)
+	}
+}
+
 func TestChatUsageUnknownWhenMissingOrInvalid(t *testing.T) {
 	for _, raw := range []string{"", "null", `{}`, `{"prompt_tokens":0,"completion_tokens":0}`, `{"prompt_tokens":3,"completion_tokens":-1,"total_tokens":2}`, `{"prompt_tokens":4,"completion_tokens":5,"total_tokens":8}`, `{"prompt_tokens":"1","completion_tokens":2,"total_tokens":3}`} {
 		if got := parseChatUsage(json.RawMessage(raw)); got != nil {

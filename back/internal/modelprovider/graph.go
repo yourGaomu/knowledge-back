@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"myai-knowledge/internal/graphlex"
@@ -54,7 +55,7 @@ func (g chatExtractor) Extract(ctx context.Context, text string) (result GraphEx
 	seen := make(map[string]bool, len(input))
 	for _, row := range input {
 		if !validText(row.Subject, 256) || !validText(row.Predicate, 128) || !validText(row.Object, 256) || !validText(row.Evidence, 4096) ||
-			!strings.Contains(row.Evidence, row.Subject) || !strings.Contains(row.Evidence, row.Object) {
+			!graphlex.ContainsWhitespace(row.Evidence, row.Subject) || !graphlex.ContainsWhitespace(row.Evidence, row.Object) {
 			return result, ErrGraphEvidence
 		}
 		subjectAliases, err := extractionAliases(row.SubjectAliases, row.Subject, row.Evidence)
@@ -65,8 +66,8 @@ func (g chatExtractor) Extract(ctx context.Context, text string) (result GraphEx
 		if err != nil {
 			return result, err
 		}
-		start := strings.Index(text, row.Evidence)
-		if start < 0 || start != strings.LastIndex(text, row.Evidence) {
+		evidence, start, end, ok := locateGraphEvidence(text, row.Evidence)
+		if !ok {
 			return result, ErrGraphEvidence
 		}
 		keyBytes, err := json.Marshal(row)
@@ -78,13 +79,99 @@ func (g chatExtractor) Extract(ctx context.Context, text string) (result GraphEx
 			continue
 		}
 		seen[key] = true
-		offset := utf8.RuneCountInString(text[:start])
 		out = append(out, Fact{Subject: row.Subject, Predicate: row.Predicate, Object: row.Object,
-			SubjectAliases: subjectAliases, ObjectAliases: objectAliases, Evidence: row.Evidence,
-			StartRune: offset, EndRune: offset + utf8.RuneCountInString(row.Evidence)})
+			SubjectAliases: subjectAliases, ObjectAliases: objectAliases, Evidence: evidence,
+			StartRune: start, EndRune: end})
 	}
 	result.Facts = out
 	return result, nil
+}
+
+// locateGraphEvidence 将模型可能折行的摘录映射回唯一原文区间，并只返回原件中的真实正文。
+func locateGraphEvidence(text, evidence string) (string, int, int, bool) {
+	// 1. 仅把连续空白视作等价，保留标点、大小写及所有非空白字符的严格校验。
+	textRunes := []rune(text)
+	normalized, starts, ends := normalizeWhitespaceWithSpans(textRunes)
+	needle := graphlex.NormalizeWhitespace(evidence)
+	if needle == "" {
+		return "", 0, 0, false
+	}
+	// 2. 优先按空白折叠匹配；PDF 还可能把中文词语从中间断开，此时再按删除空白匹配。
+	if start, end, ok := uniqueEvidenceSpan(normalized, needle, starts, ends); ok {
+		return string(textRunes[start:end]), start, end, true
+	}
+	withoutWhitespace, starts, ends := removeWhitespaceWithSpans(textRunes)
+	needle = graphlex.RemoveWhitespace(evidence)
+	if needle == "" {
+		return "", 0, 0, false
+	}
+	if start, end, ok := uniqueEvidenceSpan(withoutWhitespace, needle, starts, ends); ok {
+		return string(textRunes[start:end]), start, end, true
+	}
+	return "", 0, 0, false
+}
+
+func uniqueEvidenceSpan(normalized, needle string, starts, ends []int) (int, int, bool) {
+	// 1. 同一规范摘录必须唯一定位，避免重复段落造成来源坐标歧义。
+	byteStart := strings.Index(normalized, needle)
+	if byteStart < 0 || byteStart != strings.LastIndex(normalized, needle) {
+		return 0, 0, false
+	}
+	normalizedStart := utf8.RuneCountInString(normalized[:byteStart])
+	normalizedEnd := utf8.RuneCountInString(normalized[:byteStart+len(needle)])
+	if normalizedStart >= len(starts) || normalizedEnd < 1 || normalizedEnd > len(ends) {
+		return 0, 0, false
+	}
+	start, end := starts[normalizedStart], ends[normalizedEnd-1]
+	if start < 0 || end <= start {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func normalizeWhitespaceWithSpans(text []rune) (string, []int, []int) {
+	var normalized strings.Builder
+	starts := make([]int, 0, len(text))
+	ends := make([]int, 0, len(text))
+	for index := 0; index < len(text); {
+		if !isWhitespace(text[index]) {
+			normalized.WriteRune(text[index])
+			starts = append(starts, index)
+			ends = append(ends, index+1)
+			index++
+			continue
+		}
+		// 1. 只为正文内部的空白序列保留一个映射字符；段落首尾空白不扩大证据范围。
+		whitespaceStart := index
+		for index < len(text) && isWhitespace(text[index]) {
+			index++
+		}
+		if len(starts) > 0 && index < len(text) {
+			normalized.WriteByte(' ')
+			starts = append(starts, whitespaceStart)
+			ends = append(ends, index)
+		}
+	}
+	return normalized.String(), starts, ends
+}
+
+func removeWhitespaceWithSpans(text []rune) (string, []int, []int) {
+	var normalized strings.Builder
+	starts := make([]int, 0, len(text))
+	ends := make([]int, 0, len(text))
+	for index, r := range text {
+		if isWhitespace(r) {
+			continue
+		}
+		normalized.WriteRune(r)
+		starts = append(starts, index)
+		ends = append(ends, index+1)
+	}
+	return normalized.String(), starts, ends
+}
+
+func isWhitespace(r rune) bool {
+	return unicode.IsSpace(r)
 }
 
 func extractionAliases(input []string, entity, evidence string) ([]string, error) {
@@ -94,7 +181,7 @@ func extractionAliases(input []string, entity, evidence string) ([]string, error
 	aliases := make([]string, 0, len(input))
 	seen := make(map[string]struct{}, len(input))
 	for _, raw := range input {
-		if !validText(raw, 256) || !strings.Contains(evidence, raw) {
+		if !validText(raw, 256) || !graphlex.ContainsWhitespace(evidence, raw) {
 			return nil, ErrGraphEvidence
 		}
 		alias := graphlex.Normalize(raw)

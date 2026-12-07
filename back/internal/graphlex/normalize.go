@@ -26,3 +26,29 @@ func Normalize(text string) string {
 	}
 	return out.String()
 }
+
+// NormalizeWhitespace 将连续 Unicode 空白折叠为一个 ASCII 空格，不修改其他字符。
+func NormalizeWhitespace(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// ContainsWhitespace 等价比较仅忽略空白的数量和类型，不忽略字符、标点或大小写。
+func ContainsWhitespace(text, fragment string) bool {
+	fragment = NormalizeWhitespace(fragment)
+	if fragment == "" {
+		return false
+	}
+	return strings.Contains(NormalizeWhitespace(text), fragment) ||
+		strings.Contains(RemoveWhitespace(text), RemoveWhitespace(fragment))
+}
+
+// RemoveWhitespace 删除 Unicode 空白，用于处理 PDF 在中文字符之间插入的换行。
+func RemoveWhitespace(text string) string {
+	var out strings.Builder
+	for _, r := range text {
+		if !unicode.IsSpace(r) {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}

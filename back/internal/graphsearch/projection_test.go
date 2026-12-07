@@ -35,3 +35,24 @@ func TestProjectionAliasesStayBoundToExactSourceEvidence(t *testing.T) {
 		t.Fatalf("超过别名预算未拒绝：%v", err)
 	}
 }
+
+// TestProjectionAcceptsWhitespaceWrappedEntityNames 验证实体名称可折行而证据及坐标仍精确绑定原文。
+func TestProjectionAcceptsWhitespaceWrappedEntityNames(t *testing.T) {
+	// 1. 模型可将 PDF 折行的实体名称回报为普通空格，但证据本身必须是切片的精确原文区间。
+	text := "传输控制协议（Transmission\nControl Protocol，TCP）"
+	start := len([]rune("传输控制协议（"))
+	evidenceEnd := len([]rune(text))
+	source := Projection{Space: uuid.NewString(), KB: uuid.NewString(), Version: uuid.NewString(), Chunk: uuid.NewString(),
+		Revision: 1, Epoch: 1, SettingsVersion: 2, VisibleFrom: 1, Text: text,
+		Facts: []modelprovider.Fact{{Subject: "Transmission Control Protocol", Predicate: "有简称", Object: "TCP",
+			Evidence: string([]rune(text)[start:evidenceEnd]), StartRune: start, EndRune: evidenceEnd}}}
+	parameters, err := projectionParameters(source)
+	if err != nil || len(parameters.Facts) != 1 || parameters.Facts[0].Subject != "transmission control protocol" {
+		t.Fatalf("实体折行未按空白规范化校验：%+v / %v", parameters.Facts, err)
+	}
+	// 2. 仅实体空白形态可规范化；原文证据内容或坐标不匹配时仍拒绝投影。
+	source.Facts[0].Object = "UDP"
+	if _, err := projectionParameters(source); err != errInput {
+		t.Fatalf("原文不支持的实体未拒绝：%v", err)
+	}
+}

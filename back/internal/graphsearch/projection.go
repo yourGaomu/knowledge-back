@@ -193,7 +193,7 @@ func projectionParameters(source Projection) (projectionParams, error) {
 		// 2. 源切片必须逐字支持摘录和实体，避免接受凭空生成的证据坐标。
 		if !validGraphValue(item.Subject, 256) || !validGraphValue(item.Object, 256) || !validGraphValue(item.Predicate, 128) ||
 			!validGraphValue(item.Evidence, 4096) || item.StartRune < 0 || item.EndRune > len(text) || item.EndRune <= item.StartRune ||
-			string(text[item.StartRune:item.EndRune]) != item.Evidence || !strings.Contains(item.Evidence, item.Subject) || !strings.Contains(item.Evidence, item.Object) {
+			string(text[item.StartRune:item.EndRune]) != item.Evidence || !graphlex.ContainsWhitespace(item.Evidence, item.Subject) || !graphlex.ContainsWhitespace(item.Evidence, item.Object) {
 			return projectionParams{}, errInput
 		}
 		subjectAliases, err := projectedAliases(item.SubjectAliases, item.Subject, item.Evidence)
