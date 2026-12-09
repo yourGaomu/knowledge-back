@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -52,7 +51,7 @@ func (n *neo4j) WriteGraphSource(ctx context.Context, work governance.GraphWork,
 // NewProjectionRegistry 注册使用独立写入账号的图谱适配器。入参无，返回注册表或声明校验错误。
 func NewProjectionRegistry() (*registry.Registry[Config, Projector], error) {
 	return registry.New(registry.Entry[Config, Projector]{ID: Neo4jProjection, Build: func(_ context.Context, cfg Config, m *registry.Monitor) (Projector, error) {
-		return openNeo4j(cfg, m)
+		return openNeo4j(cfg, m, governance.GraphProjectionWriteTimeout)
 	}, Spec: registry.Spec{
 		Version: 1, Capability: "graph_projection", Health: registry.DependencyProbe,
 		Fields: []registry.Field{
@@ -61,7 +60,7 @@ func NewProjectionRegistry() (*registry.Registry[Config, Projector], error) {
 			{Name: "username", Type: "string", Required: true, Rule: "图谱投影写入账号"},
 			{Name: "password", Type: "string", Required: true, Secret: true, Rule: "数据库凭证"},
 		},
-		Limits: registry.Limits{Timeout: 6 * time.Second, MaxInFlight: 4, PerSecond: 8, Burst: 16,
+		Limits: registry.Limits{Timeout: governance.GraphProjectionWriteTimeout, MaxInFlight: 4, PerSecond: 8, Burst: 16,
 			InputBudget: "单切片每次最多 32 条事实，只提交实体、关系及来源坐标"},
 	}})
 }

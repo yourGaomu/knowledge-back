@@ -20,6 +20,8 @@ const (
 	GraphProjectionTask  = "knowledge:graph_projection"
 	GraphProjectionQueue = "knowledge-graph"
 	graphMaxAttempts     = 3
+	// GraphProjectionWriteTimeout 限定单份来源写入 Neo4j 的总耗时，包含首次执行计划编译与提交。
+	GraphProjectionWriteTimeout = 20 * time.Second
 )
 
 // ErrGraphBudget 表示空间或库的图谱抽取日预算已用完。
@@ -110,7 +112,7 @@ type GraphProjectionWorker struct {
 
 // TaskTimeout 返回由部署的模型时限推导出的 Asynq 总时限，给领取、投影及结算预留时间。
 func (w GraphProjectionWorker) TaskTimeout() time.Duration {
-	return w.Auth.graphModelTimeout + 15*time.Second
+	return w.Auth.graphModelTimeout + GraphProjectionWriteTimeout + 10*time.Second
 }
 
 // Handle 仅消费尝试 UUID。返回大多为空，由数据库巡检重新投递失败或未完成的任务。
@@ -132,8 +134,8 @@ func (w GraphProjectionWorker) Handle(ctx context.Context, task *asynq.Task) err
 	if err != nil {
 		return w.failure(payload.ID, "claim_failed")
 	}
-	// 2. 有效来源调用当前绑定模型，过期来源只向 Neo4j 提交空证据。
-	bounded, cancel := context.WithTimeout(ctx, w.Auth.graphModelTimeout+10*time.Second)
+	// 2. 有效来源调用当前绑定模型，过期来源只提交空证据。给写入保留完整预算，另留时间确认游标。
+	bounded, cancel := context.WithTimeout(ctx, w.TaskTimeout()-5*time.Second)
 	reason := w.project(bounded, work)
 	cancel()
 	retry := graphRetry(work, reason, now())

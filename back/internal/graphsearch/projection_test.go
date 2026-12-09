@@ -3,11 +3,39 @@ package graphsearch
 import (
 	"slices"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"myai-knowledge/internal/governance"
 	"myai-knowledge/internal/modelprovider"
 )
+
+// TestNeo4jWriteUsesIndependentTimeout 验证投影与查询分别使用各自的客户端时限。
+func TestNeo4jWriteUsesIndependentTimeout(t *testing.T) {
+	// 1. 构造两个能力的客户端，只检查配置，无需连接真实数据库。
+	cfg := Config{Endpoint: "http://127.0.0.1:7474", Database: "neo4j", Username: "test", Password: "test"}
+	reads, err := NewRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes, err := NewProjectionRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := reads.Build(t.Context(), Neo4jEvidence, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := writes.Build(t.Context(), Neo4jProjection, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. 读侧保持原时限，写侧 HTTP 时限覆盖任务预留的写入预算。
+	if reader.(*neo4j).client.Timeout != 6*time.Second || writer.(*neo4j).client.Timeout != governance.GraphProjectionWriteTimeout {
+		t.Fatal("Neo4j 读写客户端时限未独立设置")
+	}
+}
 
 // TestProjectionAliasesStayBoundToExactSourceEvidence 验证别名规范化、证据绑定和输入预算。
 func TestProjectionAliasesStayBoundToExactSourceEvidence(t *testing.T) {

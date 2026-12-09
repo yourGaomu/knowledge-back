@@ -26,6 +26,7 @@ import (
 
 const Neo4jEvidence = "neo4j_evidence"
 const maxDictionaryCaches = 12
+const graphReadTimeout = 6 * time.Second
 
 var (
 	databaseName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -67,7 +68,7 @@ func NewRegistry() (*registry.Registry[Config, Channel], error) {
 			{Name: "database", Type: "string", Required: true, Rule: "运维指定的数据库名称"},
 			{Name: "username", Type: "string", Required: true, Rule: "查询用途账号；数据库权限由 Neo4j 版本和账号角色决定"},
 			{Name: "password", Type: "string", Required: true, Secret: true, Rule: "数据库凭证"}},
-		Limits: registry.Limits{Timeout: 6 * time.Second, MaxInFlight: 8, PerSecond: 16, Burst: 16,
+		Limits: registry.Limits{Timeout: graphReadTimeout, MaxInFlight: 8, PerSecond: 16, Burst: 16,
 			InputBudget: "最多 40 个种子、有界一跳扩展，响应最多 64 KiB"}}})
 }
 
@@ -89,10 +90,10 @@ type dictionaryFlight struct {
 }
 
 func newNeo4j(_ context.Context, cfg Config, monitor *registry.Monitor) (Channel, error) {
-	return openNeo4j(cfg, monitor)
+	return openNeo4j(cfg, monitor, graphReadTimeout)
 }
 
-func openNeo4j(cfg Config, monitor *registry.Monitor) (*neo4j, error) {
+func openNeo4j(cfg Config, monitor *registry.Monitor, timeout time.Duration) (*neo4j, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback())) ||
 		u.User != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(cfg.Endpoint, "#%\\") ||
@@ -115,7 +116,7 @@ func openNeo4j(cfg Config, monitor *registry.Monitor) (*neo4j, error) {
 	}
 	return &neo4j{callURL: strings.TrimRight(u.String(), "/") + "/db/" + cfg.Database + "/query/v2", cfg: cfg, monitor: monitor,
 		cache: make(map[string]cachedDictionary), flights: make(map[string]*dictionaryFlight),
-		client: &http.Client{Transport: transport, Timeout: 6 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		client: &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
 type graphScope struct {
