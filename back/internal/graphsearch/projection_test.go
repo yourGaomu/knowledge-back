@@ -21,6 +21,14 @@ func TestProjectionAliasesStayBoundToExactSourceEvidence(t *testing.T) {
 		len(parameters.Facts[0].ObjectAliases) != 0 {
 		t.Fatalf("有效别名未绑定到证据：%+v / %v", parameters.Facts, err)
 	}
+	// 1.1 PDF 在别名中间折行时保留原文坐标，并用去折行后的别名建立索引。
+	source.Text = "财务部（Ｆ\nＤ）审批差旅费"
+	source.Facts[0].Evidence = source.Text
+	source.Facts[0].EndRune = utf8.RuneCountInString(source.Text)
+	parameters, err = projectionParameters(source)
+	if err != nil || len(parameters.Facts) != 1 || !slices.Equal(parameters.Facts[0].SubjectAliases, []string{"fd"}) {
+		t.Fatalf("原文折行的别名未写入：%v", err)
+	}
 
 	// 2. 原文缺少别名或别名数量超过预算时，图谱投影必须在出网前拒绝。
 	source.Facts[0].SubjectAliases = []string{"财务简称"}

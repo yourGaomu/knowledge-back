@@ -245,7 +245,7 @@ func projectedAliases(input []string, entity, evidence string) ([]string, error)
 		if length < 2 || length > 64 || alias == canonical {
 			continue
 		}
-		if !strings.Contains(normalizedEvidence, alias) {
+		if !graphlex.ContainsWhitespace(normalizedEvidence, alias) {
 			return nil, errInput
 		}
 		if _, exists := seen[alias]; exists {

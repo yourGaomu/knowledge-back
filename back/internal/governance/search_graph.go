@@ -190,9 +190,8 @@ func (s *SearchService) BrowseGraphEntities(ctx context.Context, secret string, 
 				if !ok {
 					continue
 				}
-				runes := []rune(passage.Text)
-				if alias.Evidence.End > len(runes) || alias.Evidence.Start < 0 ||
-					!strings.Contains(graphlex.Normalize(string(runes[alias.Evidence.Start:alias.Evidence.End])), name) {
+				evidence := graphMatch(alias.Evidence, passage).Passage.Text
+				if !graphlex.ContainsWhitespace(graphlex.Normalize(evidence), name) {
 					continue
 				}
 				if query != "" && strings.Contains(name, query) {
@@ -438,6 +437,7 @@ func graphCandidateIDs(candidates []GraphEvidenceCandidate) []string {
 }
 
 func verifiedGraphPassage(scopes map[string]GraphSearchScope, passages map[string]SearchPassage, candidate GraphEvidenceCandidate) (SearchPassage, bool) {
+	// 1. 检查知识库快照、当前来源及修订号，拒绝过期或超出授权范围的证据。
 	p, ok := passages[candidate.Chunk]
 	scope, scoped := scopes[candidate.KB]
 	if !ok || !scoped || p.KB != candidate.KB || p.Version != candidate.Version || p.Revision != candidate.Revision ||
@@ -446,11 +446,12 @@ func verifiedGraphPassage(scopes map[string]GraphSearchScope, passages map[strin
 		candidate.Subject == "" || candidate.Object == "" || candidate.RelationType == "" || candidate.Start < 0 || candidate.End <= candidate.Start || candidate.SeedMatches < 1 || candidate.SeedMatches > 40 {
 		return SearchPassage{}, false
 	}
+	// 2. 只在证据坐标对应的原文内匹配实体，使用与投影一致的折行规则。
 	runes := []rune(p.Text)
 	if candidate.End > len(runes) {
 		return SearchPassage{}, false
 	}
 	text := graphlex.Normalize(string(runes[candidate.Start:candidate.End]))
 	subject, object := graphlex.Normalize(candidate.Subject), graphlex.Normalize(candidate.Object)
-	return p, subject != "" && object != "" && strings.Contains(text, subject) && strings.Contains(text, object)
+	return p, graphlex.ContainsWhitespace(text, subject) && graphlex.ContainsWhitespace(text, object)
 }
